@@ -78,7 +78,11 @@ pub fn parse_time(s: &str) -> Option<i64> {
     if b.len() < 20 || b[4] != b'-' || b[7] != b'-' || !(b[10] == b'T' || b[10] == b't' || b[10] == b' ') || b[13] != b':' || b[16] != b':' {
         return None;
     }
-    let num = |a: usize, z: usize| -> Option<i64> { s.get(a..z)?.parse::<i64>().ok() };
+    let num = |a: usize, z: usize| -> Option<i64> {
+        b.get(a..z)?.iter().try_fold(0, |n, &digit| {
+            digit.is_ascii_digit().then(|| n * 10 + i64::from(digit - b'0'))
+        })
+    };
     let (y, mo, d, h, mi, se) = (num(0, 4)?, num(5, 7)?, num(8, 10)?, num(11, 13)?, num(14, 16)?, num(17, 19)?);
     if !(1..=12).contains(&mo) || !(1..=31).contains(&d) || h > 23 || mi > 59 || se > 60 {
         return None;
@@ -106,12 +110,18 @@ pub fn parse_time(s: &str) -> Option<i64> {
         c @ (b'+' | b'-') if b.len() == i + 6 && b[i + 3] == b':' => {
             let oh = num(i + 1, i + 3)?;
             let om = num(i + 4, i + 6)?;
+            if oh > 23 || om > 59 {
+                return None;
+            }
             let v = oh * 60 + om;
             if *c == b'+' { v } else { -v }
         }
         _ => return None,
     };
     let days = days_from_civil(y, mo as u32, d as u32);
+    if civil_from_days(days) != (y, mo as u32, d as u32) {
+        return None;
+    }
     let secs = days * 86_400 + h * 3600 + mi * 60 + se - offset_min * 60;
     Some(secs * 1000 + frac_ms)
 }
@@ -119,6 +129,19 @@ pub fn parse_time(s: &str) -> Option<i64> {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn reject_normalized_timestamps() {
+        for invalid in [
+            "2025-02-29T00:00:00Z", "1900-02-29T00:00:00Z", "2026-04-31T00:00:00Z",
+            "2026-01-01T-1:00:00Z", "2026-01-01T12:+1:00Z", "2026-01-01T12:00:00+-1:00",
+            "2026-01-01T12:00:00+24:00", "2026-01-01T12:00:00-05:60",
+        ] {
+            assert_eq!(parse_time(invalid), None, "{invalid}");
+        }
+        let instant = parse_time("2000-02-29T23:59:59.123456-01:00").unwrap();
+        assert_eq!(fmt_time(instant), "2000-03-01T00:59:59.123Z");
+    }
 
     #[test]
     fn roundtrip() {

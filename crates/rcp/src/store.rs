@@ -50,6 +50,7 @@ CREATE TABLE IF NOT EXISTS events(id INTEGER PRIMARY KEY, project_id TEXT, sessi
 CREATE INDEX IF NOT EXISTS events_session ON events(session_id, gap);
 CREATE TABLE IF NOT EXISTS outbox(checkpoint_id TEXT NOT NULL, sink TEXT NOT NULL, project_id TEXT NOT NULL, status TEXT NOT NULL, attempts INTEGER NOT NULL DEFAULT 0, last_error TEXT, updated_at INTEGER NOT NULL, confirmed_at INTEGER, receipt TEXT, PRIMARY KEY(checkpoint_id, sink));
 CREATE INDEX IF NOT EXISTS outbox_pending ON outbox(sink, project_id, attempts, updated_at) WHERE status='pending';
+CREATE TABLE IF NOT EXISTS pier_pull_errors(project_id TEXT PRIMARY KEY REFERENCES projects(id), error TEXT NOT NULL, tried_at INTEGER NOT NULL);
 CREATE TABLE IF NOT EXISTS pier_snapshots(project_id TEXT PRIMARY KEY REFERENCES projects(id), body TEXT NOT NULL, fetched_at INTEGER NOT NULL, last_error TEXT, tried_at INTEGER NOT NULL);
 INSERT OR IGNORE INTO meta(key, value) VALUES ('schema_version', '1');
 "#;
@@ -1557,13 +1558,19 @@ impl Store {
                 |r| r.get(0),
             )?)
         };
+        // A failed first pull has no snapshot. Also read errors saved by older runtimes.
+        let pull_error: Option<String> = self.conn.query_row(
+            "SELECT COALESCE((SELECT error FROM pier_pull_errors WHERE project_id=?1),
+                             (SELECT last_error FROM pier_snapshots WHERE project_id=?1))",
+            [&a.project_id], |r| r.get(0))?;
         Ok(json!({
+            "pull_error": pull_error,
             "project_id": a.project_id, "enabled": proj["sync"]["pier"],
             "sink": self.sink_kind(),
             "pending": count("pending")?, "confirmed": count("confirmed")?,
             "last_error": self.conn.query_row(
                 "SELECT last_error FROM outbox WHERE project_id=?1 AND sink='pier' AND status='pending' AND last_error IS NOT NULL ORDER BY updated_at DESC LIMIT 1",
-                [&a.project_id], |r| r.get::<_, String>(0)).optional()?,
+                [&a.project_id], |r| r.get::<_, String>(0)).optional()?.or(pull_error),
             "pulled_at": self.conn.query_row("SELECT fetched_at FROM pier_snapshots WHERE project_id=?1", [&a.project_id], |r| r.get::<_, i64>(0)).optional()?.map(fmt_time),
         }))
     }
@@ -1692,16 +1699,23 @@ impl Store {
         match res {
             Ok(Some(body)) => {
                 let body: String = body.chars().take(16_000).collect();
-                self.conn.execute(
+                let tx = self.conn.transaction_with_behavior(TransactionBehavior::Immediate)?;
+                tx.execute("DELETE FROM pier_pull_errors WHERE project_id=?1", [project_id])?;
+                tx.execute(
                     "INSERT INTO pier_snapshots(project_id, body, fetched_at, last_error, tried_at) VALUES (?1,?2,?3,NULL,?3)
                      ON CONFLICT(project_id) DO UPDATE SET body=excluded.body, fetched_at=excluded.fetched_at, last_error=NULL, tried_at=excluded.tried_at",
                     params![project_id, body, now],
                 )?;
+                tx.commit()?;
                 Ok(json!({"pulled": true, "chars": body.chars().count(), "fetched_at": fmt_time(now)}))
             }
             Ok(None) => Ok(json!({"pulled": false, "reason": "the sink has no shared state to offer"})),
             Err(e) => {
-                self.conn.execute("UPDATE pier_snapshots SET last_error=?2, tried_at=?3 WHERE project_id=?1", params![project_id, e, now])?;
+                self.conn.execute(
+                    "INSERT INTO pier_pull_errors(project_id,error,tried_at) VALUES (?1,?2,?3)
+                     ON CONFLICT(project_id) DO UPDATE SET error=excluded.error, tried_at=excluded.tried_at",
+                    params![project_id, e, now],
+                )?;
                 Ok(json!({"pulled": false, "error": e}))
             }
         }
@@ -1719,4 +1733,35 @@ fn self_resolution(c: &Connection, id: &str) -> Result<Option<Value>, RpcError> 
             },
         )
         .optional()?)
+}
+
+#[cfg(test)]
+mod pull_tests {
+    use super::*;
+
+    #[test]
+    fn pull_error_is_visible_before_first_snapshot_and_clears_on_recovery() {
+        let mut db = Store::open(Path::new(":memory:"), Clock::System, None).unwrap();
+        let path = std::env::current_dir().unwrap();
+        let project = db.handle("projects/bind", json!({"path":path}), Role::User).unwrap();
+        let pid = project["project"]["id"].as_str().unwrap();
+        let status = |db: &mut Store| db.sync_status(json!({"project_id":pid})).unwrap();
+
+        db.pull_record(pid, Err("offline".into())).unwrap();
+        let first = status(&mut db);
+        assert_eq!(first["pull_error"], "offline");
+        assert_eq!(first["last_error"], "offline");
+        assert!(first["pulled_at"].is_null());
+
+        db.pull_record(pid, Ok(Some("snapshot".into()))).unwrap();
+        let good = status(&mut db);
+        assert!(good["last_error"].is_null());
+        assert!(good["pull_error"].is_null());
+        assert!(good["pulled_at"].is_string());
+        db.pull_record(pid, Err("later".into())).unwrap();
+        assert_eq!(status(&mut db)["pulled_at"], good["pulled_at"]);
+        assert_eq!(status(&mut db)["pull_error"], "later");
+        db.pull_record(pid, Ok(Some("updated".into()))).unwrap();
+        assert!(status(&mut db)["last_error"].is_null());
+    }
 }
