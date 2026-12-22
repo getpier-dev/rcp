@@ -42,7 +42,10 @@ fn s<'a>(v: &'a Value, k: &str) -> Option<&'a str> {
 fn prompt_event(prompt: &str) -> &'static str {
     let p = prompt.trim_start().to_ascii_lowercase();
     let p = p.trim_start_matches(['/', '[']);
-    if p.starts_with("handoff") { "handoff" } else { "turn" }
+    match p.strip_prefix("handoff") {
+        Some(rest) if !rest.starts_with(|c: char| c.is_alphanumeric() || matches!(c, '_' | '-' | '.' | '/')) => "handoff",
+        _ => "turn",
+    }
 }
 
 pub fn run() {
@@ -411,5 +414,8 @@ mod tests {
         assert_eq!(super::prompt_event("  /handoff"), "handoff");
         assert_eq!(super::prompt_event("[HANDOFF] now"), "handoff");
         assert_eq!(super::prompt_event("please fix the handoff code"), "turn");
+        assert_eq!(super::prompt_event("handoff_test.rs fails"), "turn");
+        assert_eq!(super::prompt_event("handoffs are slow, why?"), "turn");
+        assert_eq!(super::prompt_event("handoff"), "handoff");
     }
 }

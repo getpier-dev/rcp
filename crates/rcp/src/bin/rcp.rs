@@ -5,7 +5,7 @@ use rcp_core::client::{default_home, socket_path, Client};
 use rcp_core::render::render_packet;
 use rcp_core::time::{fmt_time, parse_time};
 use serde_json::{json, Value};
-use rcp_core::sink::{PierConfig, PierHttp, DEFAULT_PIER_URL};
+use rcp_core::sink::{safe_url, PierConfig, PierHttp, DEFAULT_PIER_URL};
 use std::io::{BufRead, Write};
 use std::time::Duration;
 
@@ -131,7 +131,8 @@ fn scope(a: &Args) -> Value {
 
 fn not_before(v: &str) -> String {
     if let Some(rest) = v.strip_prefix('+') {
-        let (num, unit) = rest.split_at(rest.len().saturating_sub(1));
+        let unit = rest.char_indices().last().map_or("", |(i, _)| &rest[i..]);
+        let num = &rest[..rest.len() - unit.len()];
         let n: i64 = num.parse().unwrap_or_else(|_| die("bad duration"));
         let mult = match unit {
             "s" => 1000,
@@ -140,7 +141,9 @@ fn not_before(v: &str) -> String {
             "d" => 86_400_000,
             _ => die("duration unit must be s, m, h or d"),
         };
-        return fmt_time(rcp_core::time::Clock::System.now_ms() + n * mult);
+        let at = n.checked_mul(mult).and_then(|d| rcp_core::time::Clock::System.now_ms().checked_add(d));
+        // RFC 3339 years have four digits.
+        return at.filter(|t| (0..=253_402_300_799_999).contains(t)).map(fmt_time).unwrap_or_else(|| die("that duration is too long"));
     }
     parse_time(v).map(fmt_time).unwrap_or_else(|| die("--not-before must be RFC 3339 or +N[smhd]"))
 }
@@ -367,7 +370,7 @@ fn pier(a: &Args) {
     match a.pos.get(1).map(String::as_str) {
         Some("login") => {
             let url = a.flag("url").unwrap_or(DEFAULT_PIER_URL).trim_end_matches('/').to_string();
-            if !(url.starts_with("https://") || url.starts_with("http://localhost") || url.starts_with("http://127.0.0.1")) {
+            if !safe_url(&url) {
                 die("the Pier URL must be https (or http://localhost for a local server)");
             }
             eprintln!("Create a key at {url}/app/keys with the two Shared context scopes (lock it to one project if you like).");
@@ -375,9 +378,7 @@ fn pier(a: &Args) {
             if !key.starts_with("pier_") {
                 die("that doesn't look like a Pier API key (they start with pier_)");
             }
-            let mut cfg = PierConfig::load(&home).ok().flatten().unwrap_or_default();
-            cfg.url = url;
-            cfg.key = key;
+            let cfg = PierConfig { url, key, projects: PierConfig::links(&home) };
             let who = PierHttp::new(cfg.clone()).whoami().unwrap_or_else(|e| die(&e));
             let scopes: Vec<&str> = who["scopes"].as_array().map(|v| v.iter().filter_map(Value::as_str).collect()).unwrap_or_default();
             if !scopes.contains(&"context:write") {

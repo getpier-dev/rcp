@@ -8,6 +8,12 @@ fn clean(s: &str) -> String {
     s.replace("</rcp-memory", "<\\/rcp-memory")
 }
 
+/// Text an agent wrote. Its later lines are marked, so none can pass for one of our headings
+/// or for an instruction the user confirmed.
+fn noted(s: &str) -> String {
+    clean(s).replace("\r\n", "\n").replace(['\n', '\r', '\u{2028}', '\u{2029}'], "\n  | ")
+}
+
 fn s<'a>(v: &'a Value, k: &str) -> &'a str {
     v.get(k).and_then(Value::as_str).unwrap_or("")
 }
@@ -24,11 +30,11 @@ fn entries(out: &mut String, title: &str, v: &Value, why_key: Option<&str>) {
             let _ = writeln!(out, "{title}:");
             for e in a {
                 let src = s(e, "source");
-                let _ = write!(out, "- {}", clean(s(e, "text")));
+                let _ = write!(out, "- {}", noted(s(e, "text")));
                 if let Some(k) = why_key {
                     match e.get(k).and_then(Value::as_str) {
                         Some(w) => {
-                            let _ = write!(out, " (why: {})", clean(w));
+                            let _ = write!(out, " (why: {})", noted(w));
                         }
                         None => out.push_str(" (why: NOT RECORDED)"),
                     }
@@ -118,7 +124,7 @@ you can propose memory changes but only the user can confirm them.\n",
         );
         match c.get("goal").and_then(Value::as_str) {
             Some(g) => {
-                let _ = writeln!(o, "Goal: {}", clean(g));
+                let _ = writeln!(o, "Goal: {}", noted(g));
             }
             None => o.push_str("Goal: unknown (not recorded)\n"),
         }
@@ -155,7 +161,7 @@ you can propose memory changes but only the user can confirm them.\n",
                 d if d["summary"].is_string() => d["summary"].as_str().unwrap_or("").to_string(),
                 d => d.to_string(),
             };
-            let _ = writeln!(o, "- {}: {}", s(g, "kind"), clean(&detail));
+            let _ = writeln!(o, "- {}: {}", noted(s(g, "kind")), noted(&detail));
         }
     }
 
