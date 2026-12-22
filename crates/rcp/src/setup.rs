@@ -5,6 +5,9 @@
 //! out again. Codex hooks still have to be trusted in Codex (`/hooks`); setup never trusts them.
 
 use serde_json::{json, Map, Value};
+use std::fs::OpenOptions;
+use std::io::Write;
+use std::os::unix::fs::OpenOptionsExt;
 use std::path::{Path, PathBuf};
 use std::process::Command;
 
@@ -39,6 +42,22 @@ fn ours(v: &Value, marker: &str) -> bool {
     v.to_string().contains(marker)
 }
 
+/// Drop RCP's own hooks from a list of groups. A hook of the user's that shares a group with
+/// one of ours stays, along with the group's matcher.
+fn drop_ours(groups: &mut Vec<Value>, marker: &str) -> usize {
+    let mut n = 0;
+    groups.retain_mut(|g| {
+        if !ours(g, marker) {
+            return true;
+        }
+        n += 1;
+        let Some(hooks) = g.get_mut("hooks").and_then(Value::as_array_mut) else { return false };
+        hooks.retain(|h| !ours(h, marker));
+        !hooks.is_empty()
+    });
+    n
+}
+
 /// Add RCP's hook groups, replacing any older RCP entries, keeping everyone else's.
 pub fn merge_hooks(target: &mut Value, add: &Value, marker: &str) {
     if !target.is_object() {
@@ -51,7 +70,8 @@ pub fn merge_hooks(target: &mut Value, add: &Value, marker: &str) {
     let hooks = hooks.as_object_mut().unwrap();
     for (ev, groups) in add.as_object().into_iter().flatten() {
         let list = hooks.entry(ev.clone()).or_insert_with(|| json!([]));
-        let mut kept: Vec<Value> = list.as_array().cloned().unwrap_or_default().into_iter().filter(|g| !ours(g, marker)).collect();
+        let mut kept: Vec<Value> = list.as_array().cloned().unwrap_or_default();
+        drop_ours(&mut kept, marker);
         kept.extend(groups.as_array().cloned().unwrap_or_default());
         *list = Value::Array(kept);
     }
@@ -63,9 +83,7 @@ pub fn strip_hooks(target: &mut Value, marker: &str) -> usize {
     if let Some(hooks) = target.get_mut("hooks").and_then(Value::as_object_mut) {
         for list in hooks.values_mut() {
             if let Some(arr) = list.as_array_mut() {
-                let before = arr.len();
-                arr.retain(|g| !ours(g, marker));
-                n += before - arr.len();
+                n += drop_ours(arr, marker);
             }
         }
         hooks.retain(|_, l| l.as_array().is_none_or(|a| !a.is_empty()));
@@ -127,15 +145,27 @@ fn read_json(path: &Path) -> Result<Value, String> {
     }
 }
 
+/// Write the file only when it changes, so running setup again keeps the backup of the original.
 fn write_json(path: &Path, v: &Value) -> Result<(), String> {
+    if read_json(path)? == *v {
+        return Ok(());
+    }
+    // A dotfiles setup links this file elsewhere: replace what it points at, not the link.
+    let real = std::fs::canonicalize(path).unwrap_or_else(|_| path.to_path_buf());
     if path.exists() {
         std::fs::copy(path, path.with_extension("json.rcp-backup")).map_err(|e| format!("can't back up {}: {e}", path.display()))?;
     } else if let Some(d) = path.parent() {
         std::fs::create_dir_all(d).map_err(|e| e.to_string())?;
     }
-    let tmp = path.with_extension("json.rcp-tmp");
-    std::fs::write(&tmp, serde_json::to_string_pretty(v).unwrap() + "\n").map_err(|e| e.to_string())?;
-    std::fs::rename(&tmp, path).map_err(|e| e.to_string())
+    // These files can hold keys, so the new one is private until it has the old one's permissions.
+    let tmp = real.with_extension("json.rcp-tmp");
+    let _ = std::fs::remove_file(&tmp);
+    let mut f = OpenOptions::new().write(true).create_new(true).mode(0o600).open(&tmp).map_err(|e| e.to_string())?;
+    f.write_all((serde_json::to_string_pretty(v).unwrap() + "\n").as_bytes()).map_err(|e| e.to_string())?;
+    if let Ok(m) = std::fs::metadata(&real) {
+        std::fs::set_permissions(&tmp, m.permissions()).map_err(|e| e.to_string())?;
+    }
+    std::fs::rename(&tmp, &real).map_err(|e| e.to_string())
 }
 
 fn adapter_json(bin: &str) -> Result<Value, String> {
@@ -182,6 +212,7 @@ pub fn codex(remove: bool) -> Result<String, String> {
 }
 
 fn plist(rcpd: &Path, home: &Path) -> String {
+    let xml = |p: &Path| p.display().to_string().replace('&', "&amp;").replace('<', "&lt;").replace('>', "&gt;");
     let log = home.join("rcpd.log");
     format!(
         r#"<?xml version="1.0" encoding="UTF-8"?>
@@ -197,18 +228,20 @@ fn plist(rcpd: &Path, home: &Path) -> String {
 </dict>
 </plist>
 "#,
-        rcpd.display(),
-        home.display(),
-        log.display(),
-        log.display()
+        xml(rcpd),
+        xml(home),
+        xml(&log),
+        xml(&log)
     )
 }
 
 fn unit(rcpd: &Path, home: &Path) -> String {
+    // systemd reads % as a specifier and \ and " as quoting.
+    let esc = |p: &Path| p.display().to_string().replace('\\', "\\\\").replace('"', "\\\"").replace('%', "%%");
     format!(
         "[Unit]\nDescription=RCP runtime (Remember Context Protocol)\n\n[Service]\nExecStart=\"{}\" --home \"{}\"\nRestart=on-failure\n\n[Install]\nWantedBy=default.target\n",
-        rcpd.display(),
-        home.display()
+        esc(rcpd),
+        esc(home)
     )
 }
 
@@ -264,29 +297,6 @@ pub fn service(rcp_home: &Path, remove: bool) -> Result<String, String> {
     }
 }
 
-#[cfg(test)]
-mod tests {
-    use super::*;
-
-    #[test]
-    fn merge_keeps_other_hooks_and_is_idempotent() {
-        let mut s = json!({"model": "x", "hooks": {"Stop": [{"hooks": [{"type": "command", "command": "mine"}]}]}, "statusLine": {"command": "theirs"}});
-        let snip = json!({"env": {"RCP_HOME": "/h"}, "hooks": {"Stop": [{"hooks": [{"command": "/b/rcp-claude hook"}]}], "SessionStart": [{"hooks": [{"command": "/b/rcp-claude hook"}]}]},
-            "permissions": {"allow": ["Bash(/b/rcp-claude checkpoint:*)"]}, "statusLine": {"command": "/b/rcp-claude statusline"}});
-        merge_claude(&mut s, &snip);
-        merge_claude(&mut s, &snip);
-        assert_eq!(s["hooks"]["Stop"].as_array().unwrap().len(), 2, "theirs kept, ours once");
-        assert_eq!(s["permissions"]["allow"].as_array().unwrap().len(), 1);
-        assert_eq!(s["statusLine"]["command"], "theirs");
-        assert_eq!(s["model"], "x");
-        let n = strip_claude(&mut s);
-        assert_eq!(n, 3);
-        assert_eq!(s["hooks"]["Stop"].as_array().unwrap().len(), 1);
-        assert!(s["hooks"].get("SessionStart").is_none());
-        assert!(s["env"].get("RCP_HOME").is_none());
-    }
-}
-
 pub const BINS: [&str; 5] = ["rcp", "rcpd", "rcp-claude", "rcp-codex", "rcp-probe"];
 
 /// Link the binaries into ~/.local/bin, so `rcp` works in any terminal. Links that point
@@ -320,7 +330,92 @@ pub fn link_bins(remove: bool) -> Result<String, String> {
     let verb = if remove { "unlinked" } else { "linked" };
     let mut msg = if done.is_empty() { format!("commands: already in {}", dir.display()) } else { format!("commands: {verb} {} in {}", done.join(", "), dir.display()) };
     if !remove && !on_path {
-        msg.push_str(&format!(". Add it to your PATH: echo 'export PATH=\"$HOME/.local/bin:$PATH\"' >> ~/.zshrc"));
+        msg.push_str(". Add it to your PATH: echo 'export PATH=\"$HOME/.local/bin:$PATH\"' >> ~/.zshrc");
     }
     Ok(msg)
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn merge_keeps_other_hooks_and_is_idempotent() {
+        let mut s = json!({"model": "x", "hooks": {"Stop": [{"hooks": [{"type": "command", "command": "mine"}]}]}, "statusLine": {"command": "theirs"}});
+        let snip = json!({"env": {"RCP_HOME": "/h"}, "hooks": {"Stop": [{"hooks": [{"command": "/b/rcp-claude hook"}]}], "SessionStart": [{"hooks": [{"command": "/b/rcp-claude hook"}]}]},
+            "permissions": {"allow": ["Bash(/b/rcp-claude checkpoint:*)"]}, "statusLine": {"command": "/b/rcp-claude statusline"}});
+        merge_claude(&mut s, &snip);
+        merge_claude(&mut s, &snip);
+        assert_eq!(s["hooks"]["Stop"].as_array().unwrap().len(), 2, "theirs kept, ours once");
+        assert_eq!(s["permissions"]["allow"].as_array().unwrap().len(), 1);
+        assert_eq!(s["statusLine"]["command"], "theirs");
+        assert_eq!(s["model"], "x");
+        let n = strip_claude(&mut s);
+        assert_eq!(n, 3);
+        assert_eq!(s["hooks"]["Stop"].as_array().unwrap().len(), 1);
+        assert!(s["hooks"].get("SessionStart").is_none());
+        assert!(s["env"].get("RCP_HOME").is_none());
+    }
+
+    fn scratch() -> PathBuf {
+        let d = std::env::temp_dir().join(crate::ids::new_id("setup"));
+        std::fs::create_dir_all(&d).unwrap();
+        d
+    }
+
+    #[test]
+    fn a_hook_sharing_a_group_with_ours_is_kept() {
+        let mut s = json!({"hooks": {"Stop": [{"matcher": "x", "hooks": [{"command": "mine"}, {"command": "/b/rcp-claude hook"}]}]}});
+        merge_hooks(&mut s, &json!({"Stop": [{"hooks": [{"command": "/b/rcp-claude hook"}]}]}), "rcp-claude");
+        assert_eq!(s["hooks"]["Stop"][0], json!({"matcher": "x", "hooks": [{"command": "mine"}]}));
+        assert_eq!(s["hooks"]["Stop"].as_array().unwrap().len(), 2);
+        assert_eq!(strip_hooks(&mut s, "rcp-claude"), 1);
+        assert_eq!(s["hooks"]["Stop"], json!([{"matcher": "x", "hooks": [{"command": "mine"}]}]));
+    }
+
+    #[test]
+    fn a_linked_settings_file_stays_linked() {
+        let d = scratch();
+        let (real, link) = (d.join("dotfiles.json"), d.join("settings.json"));
+        std::fs::write(&real, "{}").unwrap();
+        std::os::unix::fs::symlink(&real, &link).unwrap();
+        write_json(&link, &json!({"a": 1})).unwrap();
+        assert!(link.symlink_metadata().unwrap().file_type().is_symlink());
+        assert_eq!(read_json(&real).unwrap(), json!({"a": 1}));
+        std::fs::remove_dir_all(d).unwrap();
+    }
+
+    #[test]
+    fn a_private_settings_file_stays_private() {
+        use std::os::unix::fs::PermissionsExt;
+        let d = scratch();
+        let f = d.join("settings.json");
+        std::fs::write(&f, "{}").unwrap();
+        std::fs::set_permissions(&f, std::fs::Permissions::from_mode(0o600)).unwrap();
+        write_json(&f, &json!({"a": 1})).unwrap();
+        assert_eq!(f.metadata().unwrap().permissions().mode() & 0o777, 0o600);
+        std::fs::remove_dir_all(d).unwrap();
+    }
+
+    #[test]
+    fn running_setup_again_keeps_the_first_backup() {
+        let d = scratch();
+        let f = d.join("settings.json");
+        std::fs::write(&f, "{\"original\": true}").unwrap();
+        write_json(&f, &json!({"a": 1})).unwrap();
+        write_json(&f, &json!({"a": 1})).unwrap();
+        assert_eq!(read_json(&d.join("settings.json.rcp-backup")).unwrap(), json!({"original": true}));
+        // Removing entries from a file that was never there leaves nothing behind.
+        write_json(&d.join("absent.json"), &json!({})).unwrap();
+        assert!(!d.join("absent.json").exists());
+        std::fs::remove_dir_all(d).unwrap();
+    }
+
+    #[test]
+    fn service_files_escape_the_paths() {
+        let p = plist(Path::new("/A & B/<x>/rcpd"), Path::new("/h"));
+        assert!(p.contains("<string>/A &amp; B/&lt;x&gt;/rcpd</string>"), "{p}");
+        let u = unit(Path::new("/100%/rcpd"), Path::new("/h"));
+        assert!(u.contains("/100%%/rcpd"), "{u}");
+    }
 }

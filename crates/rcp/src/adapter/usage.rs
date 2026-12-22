@@ -163,8 +163,10 @@ pub fn for_hook(client: &str, input: &Value, now_ms: i64) -> Option<Usage> {
         let tp = input.get("transcript_path").and_then(Value::as_str)?;
         let mut u = from_codex_rollout(Path::new(tp))?;
         // A snapshot from before a window reset says nothing about now.
+        let fullest = u.highest().map(|w| w.used_percent);
         u.windows.retain(|w| w.resets_at.is_none_or(|t| t * 1000 > now_ms));
-        if u.windows.is_empty() {
+        // The fullest window is the one that was reached; once it resets, so has the limit.
+        if u.highest().map(|w| w.used_percent) != fullest || u.windows.is_empty() {
             u.reached = None;
         }
         return Some(u);
@@ -186,5 +188,17 @@ mod tests {
         let k = from_claude_rate_limits(&json!({"five_hour": {"used_percentage": 23.5, "resets_at": 1738425600}, "seven_day": {"used_percentage": 41.2}}));
         assert_eq!(k.highest().unwrap().name, "weekly");
         assert!(k.describe().contains("5h 24%"));
+    }
+
+    #[test]
+    fn a_reached_limit_ends_when_its_window_resets() {
+        let f = std::env::temp_dir().join(crate::ids::new_id("rollout"));
+        let line = json!({"payload": {"rate_limits": {"primary": {"used_percent": 100.0, "window_minutes": 300, "resets_at": 1000},
+            "secondary": {"used_percent": 40.0, "window_minutes": 10080, "resets_at": 9000}, "rate_limit_reached_type": "primary"}}});
+        std::fs::write(&f, line.to_string()).unwrap();
+        let at = |secs: i64| for_hook("codex", &json!({"transcript_path": f}), secs * 1000).unwrap().reached;
+        assert_eq!(at(500).as_deref(), Some("primary"));
+        assert_eq!(at(2000), None, "the 5h window reset; weekly is at 40%");
+        std::fs::remove_file(f).unwrap();
     }
 }

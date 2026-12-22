@@ -155,12 +155,18 @@ impl PierConfig {
         home.join("pier.json")
     }
 
-    pub fn load(home: &Path) -> std::io::Result<Option<Self>> {
+    fn read(home: &Path) -> std::io::Result<Option<Self>> {
         match fs::read_to_string(Self::path(home)) {
             Ok(s) => serde_json::from_str(&s).map(Some).map_err(std::io::Error::other),
             Err(e) if e.kind() == std::io::ErrorKind::NotFound => Ok(None),
             Err(e) => Err(e),
         }
+    }
+
+    /// The signed-in configuration, or None. A file without a key is a signed-out one that
+    /// still remembers its project links.
+    pub fn load(home: &Path) -> std::io::Result<Option<Self>> {
+        Ok(Self::read(home)?.filter(|c| !c.key.is_empty()))
     }
 
     /// Atomic write with owner-only permissions.
@@ -175,7 +181,23 @@ impl PierConfig {
         fs::rename(tmp, Self::path(home))
     }
 
+    /// Which Pier project each RCP project goes to; kept when the user signs out.
+    pub fn links(home: &Path) -> BTreeMap<String, String> {
+        Self::read(home).ok().flatten().map(|c| c.projects).unwrap_or_default()
+    }
+
+    /// Forget the key. Links stay: without them the next sign-in would deliver to projects
+    /// named after local folders instead of the ones the user chose.
     pub fn remove(home: &Path) -> std::io::Result<bool> {
+        if let Ok(Some(c)) = Self::read(home) {
+            if !c.projects.is_empty() {
+                let signed_in = !c.key.is_empty();
+                if signed_in {
+                    PierConfig { key: String::new(), ..c }.save(home)?;
+                }
+                return Ok(signed_in);
+            }
+        }
         match fs::remove_file(Self::path(home)) {
             Ok(()) => Ok(true),
             Err(e) if e.kind() == std::io::ErrorKind::NotFound => Ok(false),
@@ -187,6 +209,17 @@ impl PierConfig {
 pub struct PierHttp {
     cfg: PierConfig,
     agent: ureq::Agent,
+}
+
+/// Keys only travel over https, or in the clear to this machine.
+pub fn safe_url(url: &str) -> bool {
+    if url.starts_with("https://") {
+        return true;
+    }
+    let Some(rest) = url.strip_prefix("http://") else { return false };
+    let host = rest.split(['/', '?', '#']).next().unwrap_or("");
+    let (name, port) = host.split_once(':').unwrap_or((host, "0"));
+    matches!(name, "localhost" | "127.0.0.1") && port.parse::<u16>().is_ok()
 }
 
 /// Path segment encoding for a project name or git remote.
@@ -363,5 +396,18 @@ mod tests {
     fn config_never_prints_key() {
         let c = PierConfig { url: "https://x".into(), key: "pier_live_secret".into(), projects: Default::default() };
         assert!(!format!("{c:?}").contains("secret"));
+    }
+
+    #[test]
+    fn signing_out_keeps_the_project_links() {
+        let home = std::env::temp_dir().join(crate::ids::new_id("pier"));
+        let c = PierConfig { url: "https://x".into(), key: "pier_k".into(), projects: [("prj_1".to_string(), "github.com/a/b".to_string())].into() };
+        c.save(&home).unwrap();
+        assert!(PierConfig::remove(&home).unwrap());
+        assert!(PierConfig::load(&home).unwrap().is_none(), "signed out");
+        assert!(!fs::read_to_string(PierConfig::path(&home)).unwrap_or_default().contains("pier_k"));
+        assert_eq!(PierConfig::links(&home).get("prj_1").map(String::as_str), Some("github.com/a/b"));
+        assert!(!PierConfig::remove(&home).unwrap(), "already signed out");
+        fs::remove_dir_all(home).unwrap();
     }
 }

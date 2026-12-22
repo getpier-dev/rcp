@@ -139,7 +139,7 @@ fn checkpoint(c: &mut Client, sid: &str, flags: &[(String, String)]) -> String {
                 p[k] = x.clone();
             }
         }
-        for k in ["verified", "unverified", "next"] {
+        for k in ["decisions", "tried", "verified", "unverified", "next"] {
             if let Some(a) = p[k].as_array().cloned() {
                 p[k] = Value::Array(a.into_iter().map(|e| if e.is_string() { json!({"text": e}) } else { e }).collect());
             }
@@ -160,13 +160,15 @@ fn checkpoint(c: &mut Client, sid: &str, flags: &[(String, String)]) -> String {
                     p[v.as_str()] = json!([]);
                 }
             }
-            _ => {}
+            "session" | "event-id" | "json" => {}
+            // Saving without it would lose what the agent meant to record.
+            _ => die(&format!("unknown flag --{k}; nothing was saved")),
         }
     }
     // Everything a model reports through the bridge is agent-reported.
     for k in ["decisions", "tried", "verified", "unverified", "next"] {
         if let Some(a) = p.get_mut(k).and_then(Value::as_array_mut) {
-            for e in a {
+            for e in a.iter_mut().filter(|e| e.is_object()) {
                 e["source"] = json!("agent_reported");
             }
         }
@@ -176,7 +178,18 @@ fn checkpoint(c: &mut Client, sid: &str, flags: &[(String, String)]) -> String {
         None => format!("ckpt_{:016x}", fnv64(p.to_string().as_bytes())),
     };
     p["event_id"] = json!(eid);
-    let r = c.call("checkpoints/append", p).unwrap_or_else(|e| die(&e.to_string()));
+    let mut r = c.call("checkpoints/append", p.clone()).unwrap_or_else(|e| die(&e.to_string()));
+    // The same words as an older checkpoint, after others in between: the work went back to
+    // that state, so it has to become the latest again rather than count as a repeat.
+    if r["duplicate"] == true && get(flags, "event-id").is_none() {
+        let l = c.call("checkpoints/list", json!({"session_id": sid, "limit": 1})).unwrap_or_else(|e| die(&e.to_string()));
+        let last = &l["checkpoints"][0];
+        let same = ["goal", "decisions", "tried", "verified", "unverified", "next"].iter().all(|k| last[k] == r["checkpoint"][k]);
+        if !same {
+            p["event_id"] = json!(format!("ckpt_{:016x}", fnv64(format!("{eid}{}", last["id"]).as_bytes())));
+            r = c.call("checkpoints/append", p).unwrap_or_else(|e| die(&e.to_string()));
+        }
+    }
     let mut ck = r["checkpoint"].clone();
     let status = |ck: &Value| match &ck["sync"]["pier"] {
         Value::String(s) => s.clone(),
