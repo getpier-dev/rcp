@@ -187,12 +187,12 @@ fn checkpoint(c: &mut Client, sid: &str, flags: &[(String, String)]) -> String {
     let mut note = String::new();
     if status(&ck) == "pending" {
         if let (Some(pid), Some(id)) = (ck["project_id"].as_str().map(String::from), ck["id"].as_str().map(String::from)) {
-            match c.call("sync/flush", json!({"project_id": pid})) {
+            match c.call("sync/flush", json!({"project_id": pid, "checkpoint_id": id})) {
                 Ok(f) => {
                     if let Ok(g) = c.call("checkpoints/get", json!({"checkpoint_id": id})) {
                         ck = g["checkpoint"].clone();
                     }
-                    if let Some(e) = f["last_error"].as_str() {
+                    if let Some(e) = f["last_error"].as_str().filter(|_| status(&ck) == "pending") {
                         note = format!(" ({e}; it stays queued and is retried at the next Stop)");
                     }
                 }
