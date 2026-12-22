@@ -115,6 +115,11 @@ fn failed_batch_yields_to_new_work_and_receipts_are_monotonic() {
         )
         .unwrap();
     }
+    let (_, immediate) = db.flush_plan(json!({"project_id":pid,"checkpoint_id":"c50"})).unwrap().unwrap();
+    assert_eq!(immediate.len(), 1);
+    assert_eq!(immediate[0].0, "c50");
+    let (_, wrong) = db.flush_plan(json!({"project_id":"other","checkpoint_id":"c50"})).unwrap().unwrap();
+    assert!(wrong.is_empty());
     let (_, batch) = db.flush_plan(json!({})).unwrap().unwrap();
     assert_eq!(batch.len(), 50);
     db.flush_record(
@@ -132,4 +137,37 @@ fn failed_batch_yields_to_new_work_and_receipts_are_monotonic() {
         .handle("checkpoints/get", json!({"checkpoint_id":"c50"}), Role::Bridge)
         .unwrap();
     assert_eq!(cp["checkpoint"]["sync"]["pier"]["receipt"], "saved");
+}
+
+#[test]
+fn immediate_checkpoint_bypasses_a_full_backlog_without_losing_retries() {
+    let h = H::with_mock(true);
+    let ws = h.ws("backlog");
+    let pid = h.bind(&ws);
+    let project = json!({"project_id":pid});
+    h.user().call("projects/setSync", json!({"project_id":pid,"sink":"pier","enabled":true})).unwrap();
+    let mut bridge = h.bridge();
+    let session = bridge.call(
+        "sessions/register",
+        json!({"client":"claude-code","external_id":"backlog","cwd":ws}),
+    ).unwrap();
+    let sid = session["session"]["id"].as_str().unwrap();
+    for i in 0..50 {
+        bridge.call("checkpoints/append", json!({
+            "session_id":sid, "event_id":format!("older-{i}"), "goal":"older work"
+        })).unwrap();
+    }
+    let output = std::process::Command::new(common::HOOK)
+        .args(["checkpoint", "--session", sid, "--goal", "current"])
+        .env("RCP_HOME", &h.home)
+        .current_dir(&ws)
+        .output().unwrap();
+    assert!(output.status.success(), "{output:?}");
+    assert!(String::from_utf8_lossy(&output.stdout).contains("Pier: confirmed"), "{output:?}");
+    let status = bridge.call("sync/status", project.clone()).unwrap();
+    assert_eq!(status["confirmed"], 1);
+    assert_eq!(status["pending"], 50);
+    let bulk = bridge.call("sync/flush", project.clone()).unwrap();
+    assert_eq!(bulk["delivered"], 50);
+    assert_eq!(bridge.call("sync/status", project).unwrap()["pending"], 0);
 }

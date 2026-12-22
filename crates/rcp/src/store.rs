@@ -1603,19 +1603,31 @@ impl Store {
         #[derive(Deserialize)]
         struct P {
             project_id: Option<String>,
+            checkpoint_id: Option<String>,
         }
         let a: P = p(if params.is_null() { json!({}) } else { params })?;
         let Some(sink) = self.sink.clone().filter(|s| s.kind() != "absent") else { return Ok(None) };
         let rows: Vec<(String, String, String, String)> = {
-            let mut stmt = self.conn.prepare_cached(
+            // Use an indexed equality for immediate delivery. A nullable OR here
+            // would make SQLite walk the pending queue even for one known ID.
+            let tail = if a.checkpoint_id.is_some() {
+                "AND o.checkpoint_id=?2"
+            } else {
+                "ORDER BY o.attempts, o.updated_at, c.created_at, c.revision, o.rowid LIMIT 50"
+            };
+            let mut stmt = self.conn.prepare_cached(&format!(
                 "SELECT o.checkpoint_id, o.project_id, pr.name, COALESCE(se.client, 'agent') FROM outbox o
                    JOIN sync_policies sp ON sp.project_id=o.project_id AND sp.sink=o.sink
                    JOIN projects pr ON pr.id=o.project_id
                    JOIN checkpoints c ON c.id=o.checkpoint_id LEFT JOIN sessions se ON se.id=c.session_id
                  WHERE o.sink='pier' AND o.status='pending' AND sp.enabled=1 AND (?1 IS NULL OR o.project_id=?1)
-                 ORDER BY o.attempts, o.updated_at, c.created_at, c.revision, o.rowid LIMIT 50",
-            )?;
-            let v = stmt.query_map([&a.project_id], |r| Ok((r.get(0)?, r.get(1)?, r.get(2)?, r.get(3)?)))?.collect::<Result<_, _>>()?;
+                 {tail}",
+            ))?;
+            let mut args = vec![a.project_id.as_deref()];
+            if let Some(id) = a.checkpoint_id.as_deref() {
+                args.push(Some(id));
+            }
+            let v = stmt.query_map(rusqlite::params_from_iter(args), |r| Ok((r.get(0)?, r.get(1)?, r.get(2)?, r.get(3)?)))?.collect::<Result<_, _>>()?;
             v
         };
         let mut items = vec![];

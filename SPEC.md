@@ -265,7 +265,9 @@ it. `events/list` (`project_id` or `session_id`) returns the evidence in order.
 Sinks are optional and opt-in per project (`projects/setSync`, user role). A
 checkpoint is queued only if its project had sync enabled when it was appended.
 `sync/flush` delivers pending items, keyed by checkpoint ID so retries are
-idempotent. With no sink configured it returns `{"sink":"absent"}` and items stay
+idempotent. An optional `checkpoint_id` restricts delivery to one pending item
+and still respects the project filter and sync policy. Omitting it keeps the
+normal batch behavior. With no sink configured it returns `{"sink":"absent"}` and items stay
 pending. The runtime never flushes on its own.
 
 ```json
