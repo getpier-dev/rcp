@@ -1,11 +1,11 @@
-//! Lifecycle hook handler shared by agent CLIs with Claude-Code-style hooks
-//! (Claude Code, Codex). One process per hook event; always exits 0 so a
+//! Lifecycle hook handler shared by the agent adapters. `handle` speaks the Claude Code
+//! hook contract, which Codex shares; `cursor` and `antigravity` translate their app's
+//! events into it and its answers back. One process per hook event; always exits 0 so a
 //! missing runtime never blocks the user's session. When the runtime is
 //! unreachable the event is spooled locally and replayed later as a gap.
 
-use super::{connect, profile, usage};
-use crate::client::{default_home, Client};
-use crate::render::render_packet;
+use super::{antigravity, connect, cursor, packet_text, profile, usage, Dialect};
+use crate::client::{default_home, Client, ClientError};
 use crate::time::{fmt_time, Clock};
 use serde_json::{json, Value};
 use std::io::{Read, Write};
@@ -18,28 +18,44 @@ fn append_due(c: &mut Client, sess: &Value, text: &mut String) {
     }
 }
 
-fn emit(event: &str, text: &str) {
-    let out = json!({"hookSpecificOutput": {"hookEventName": event, "additionalContext": text}});
+/// What a hook wants the app to do. Each adapter prints it in its app's own format.
+#[derive(Debug, Default)]
+pub(super) struct Out {
+    /// Text for the model's context.
+    pub context: Vec<String>,
+    /// Ask the agent to continue once before it stops, with this message.
+    pub block: Option<String>,
+    /// The session belongs to a bound project.
+    pub bound: bool,
+}
+
+impl Out {
+    fn emit(&mut self, text: &str) {
+        self.context.push(text.into());
+    }
+
+    fn block(&mut self, reason: &str) {
+        self.block = Some(reason.into());
+    }
+
+    pub fn text(&self) -> Option<String> {
+        (!self.context.is_empty()).then(|| self.context.join("\n"))
+    }
+}
+
+pub(super) fn print(out: &Value) {
     let mut so = std::io::stdout().lock();
     let _ = so.write_all(out.to_string().as_bytes());
     let _ = so.write_all(b"\n");
 }
 
-/// Ask Claude to continue once before stopping (Stop / SubagentStop decision control).
-fn block(reason: &str) {
-    let out = json!({"decision": "block", "reason": reason});
-    let mut so = std::io::stdout().lock();
-    let _ = so.write_all(out.to_string().as_bytes());
-    let _ = so.write_all(b"\n");
-}
-
-fn s<'a>(v: &'a Value, k: &str) -> Option<&'a str> {
+pub(super) fn s<'a>(v: &'a Value, k: &str) -> Option<&'a str> {
     v.get(k).and_then(Value::as_str).filter(|x| !x.is_empty())
 }
 
 /// RCP lifecycle event for a Claude prompt. A prompt that starts with "handoff"
 /// (optionally "/handoff" or "[handoff]") is a handoff boundary; others are turns.
-fn prompt_event(prompt: &str) -> &'static str {
+pub(super) fn prompt_event(prompt: &str) -> &'static str {
     let p = prompt.trim_start().to_ascii_lowercase();
     let p = p.trim_start_matches(['/', '[']);
     match p.strip_prefix("handoff") {
@@ -52,29 +68,63 @@ pub fn run() {
     let mut raw = String::new();
     let _ = std::io::stdin().read_to_string(&mut raw);
     let input: Value = serde_json::from_str(&raw).unwrap_or(Value::Null);
-    let event = s(&input, "hook_event_name").unwrap_or("").to_string();
+    match profile().dialect {
+        Dialect::Claude => claude(&input),
+        Dialect::Cursor => cursor::run(&input),
+        Dialect::Antigravity => antigravity::run(&input),
+    }
+}
+
+/// Claude Code and Codex.
+fn claude(input: &Value) {
+    // Cursor also runs the hooks in ~/.claude/settings.json. Its sessions are rcp-cursor's:
+    // recording them here too would give one conversation two sessions, one under the wrong name.
+    if input.get("cursor_version").is_some() {
+        return;
+    }
+    let event = s(input, "hook_event_name").unwrap_or("").to_string();
+    let mut out = Out::default();
     match connect() {
         Ok(mut c) => {
             replay_spool(&mut c);
-            if let Err(e) = handle(&mut c, &event, &input) {
-                eprintln!("{}: {event}: {e}", profile().bin);
-            }
+            step(&mut c, &event, input, &mut out);
         }
         Err(e) => {
-            spool(&input, &event, &e.to_string());
+            spool(input, &event, &e.to_string());
             if event == "SessionStart" || event == "SubagentStart" {
-                emit(&event, &format!(
-                    "<rcp-memory status=\"unavailable\">The RCP runtime was unreachable at {} ({e}). Standing instructions, commitments and checkpoints were NOT restored. Do not assume there are none; tell the user if it matters.</rcp-memory>",
-                    fmt_time(Clock::System.now_ms())
-                ));
+                out.emit(&unavailable(&e));
             }
+        }
+    }
+    if let Some(text) = out.text() {
+        print(&json!({"hookSpecificOutput": {"hookEventName": event, "additionalContext": text}}));
+    }
+    if let Some(reason) = &out.block {
+        print(&json!({"decision": "block", "reason": reason}));
+    }
+}
+
+/// Handle one event, reporting an error on stderr. Returns whether it worked.
+pub(super) fn step(c: &mut Client, event: &str, input: &Value, out: &mut Out) -> bool {
+    match handle(c, event, input, out) {
+        Ok(()) => true,
+        Err(e) => {
+            eprintln!("{}: {event}: {e}", profile().bin);
+            false
         }
     }
 }
 
-type Res = Result<(), Box<dyn std::error::Error>>;
+pub(super) fn unavailable(e: &ClientError) -> String {
+    format!(
+        "<rcp-memory status=\"unavailable\">The RCP runtime was unreachable at {} ({e}). Standing instructions, commitments and checkpoints were NOT restored. Do not assume there are none; tell the user if it matters.</rcp-memory>",
+        fmt_time(Clock::System.now_ms())
+    )
+}
 
-fn session_for(c: &mut Client, input: &Value) -> Result<Option<Value>, Box<dyn std::error::Error>> {
+pub(super) type Res = Result<(), Box<dyn std::error::Error>>;
+
+pub(super) fn session_for(c: &mut Client, input: &Value) -> Result<Option<Value>, Box<dyn std::error::Error>> {
     let Some(ext) = s(input, "session_id") else { return Ok(None) };
     let r = c.call("sessions/register", json!({"client": profile().client, "external_id": ext, "cwd": s(input, "cwd")}))?;
     Ok(Some(r["session"].clone()))
@@ -143,7 +193,45 @@ fn best_effort_sync(c: &mut Client, method: &str, project_id: &str) -> Res {
     Ok(())
 }
 
-fn handle(c: &mut Client, event: &str, input: &Value) -> Res {
+/// Record the user's prompt as a turn. None if the session isn't bound.
+pub(super) fn turn_seen(c: &mut Client, input: &Value) -> Result<Option<(Value, &'static str)>, Box<dyn std::error::Error>> {
+    let Some(sess) = session_for(c, input)?.filter(|x| x["bound"].as_bool().unwrap_or(false)) else { return Ok(None) };
+    let ev = prompt_event(s(input, "prompt").unwrap_or(""));
+    record(c, sess["id"].as_str(), "turn", false, json!({"event": ev}));
+    Ok(Some((sess, ev)))
+}
+
+/// What the model should see with this prompt: everything on a handoff, otherwise only changes.
+pub(super) fn turn_packet(c: &mut Client, sess: &Value, ev: &str, input: &Value, out: &mut Out) -> Res {
+    let sid = sess["id"].as_str().unwrap_or("");
+    let mut text = String::new();
+    if !(ev == "turn" && profile().env("TURN_DELTA").as_deref() == Some("0")) {
+        // Ordinary turns only get a packet when the applicable rules changed.
+        let mode = if ev == "turn" { "delta" } else { "full" };
+        let r = c.call("context/recall", json!({"session_id": sid, "event": ev, "record_presentation": true, "mode": mode}))?;
+        if !r["unchanged"].as_bool().unwrap_or(false) {
+            text = packet_text(&r["packet"]);
+        }
+    }
+    if let Some(u) = usage_check(c, sid, input) {
+        record(c, Some(sid), "usage.warning", false, json!({"usage": u.to_json()}));
+        // Near a limit, deliver anything still queued before the turn starts.
+        if let Some(pid) = sess["project_id"].as_str() {
+            best_effort_sync(c, "sync/flush", pid)?;
+        }
+        if !text.is_empty() {
+            text.push('\n');
+        }
+        text.push_str(&usage_line(&u, sid));
+    }
+    append_due(c, sess, &mut text);
+    if !text.is_empty() {
+        out.emit(&text);
+    }
+    Ok(())
+}
+
+fn handle(c: &mut Client, event: &str, input: &Value, out: &mut Out) -> Res {
     match event {
         "SessionStart" => {
             let Some(ext) = s(input, "session_id") else { return Ok(()) };
@@ -160,6 +248,7 @@ fn handle(c: &mut Client, event: &str, input: &Value) -> Res {
             if !sess["bound"].as_bool().unwrap_or(false) {
                 return Ok(()); // no explicit binding or lineage: inject nothing
             }
+            out.bound = true;
             record(c, Some(sid), &profile().kind("SessionStart"), false, json!({"source": source}));
             // Demo isolation knob: e.g. RCP_CLAUDE_SILENT_SOURCES=resume (RCP_CODEX_… for Codex) proves a marker
             // reached the model through the compact packet and not the resume packet.
@@ -178,45 +267,18 @@ fn handle(c: &mut Client, event: &str, input: &Value) -> Res {
                 best_effort_sync(c, "sync/pull", pid)?;
             }
             let r = c.call("context/recall", json!({"session_id": sid, "event": ev, "record_presentation": true}))?;
-            let mut text = render_packet(&r["packet"], Some(&profile().bridge_cmd()));
+            let mut text = packet_text(&r["packet"]);
             if let Some(u) = usage_check(c, sid, input) {
                 text.push('\n');
                 text.push_str(&usage_line(&u, sid));
             }
             append_due(c, sess, &mut text);
-            emit("SessionStart", &text);
+            out.emit(&text);
         }
         "UserPromptSubmit" => {
-            let Some(sess) = session_for(c, input)? else { return Ok(()) };
-            if !sess["bound"].as_bool().unwrap_or(false) {
-                return Ok(());
-            }
-            let sid = sess["id"].as_str().unwrap_or("");
-            let ev = prompt_event(s(input, "prompt").unwrap_or(""));
-            record(c, Some(sid), "turn", false, json!({"event": ev}));
-            let mut text = String::new();
-            if !(ev == "turn" && profile().env("TURN_DELTA").as_deref() == Some("0")) {
-                // Ordinary turns only get a packet when the applicable rules changed.
-                let mode = if ev == "turn" { "delta" } else { "full" };
-                let r = c.call("context/recall", json!({"session_id": sid, "event": ev, "record_presentation": true, "mode": mode}))?;
-                if !r["unchanged"].as_bool().unwrap_or(false) {
-                    text = render_packet(&r["packet"], Some(&profile().bridge_cmd()));
-                }
-            }
-            if let Some(u) = usage_check(c, sid, input) {
-                record(c, Some(sid), "usage.warning", false, json!({"usage": u.to_json()}));
-                // Near a limit, deliver anything still queued before the turn starts.
-                if let Some(pid) = sess["project_id"].as_str() {
-                    best_effort_sync(c, "sync/flush", pid)?;
-                }
-                if !text.is_empty() {
-                    text.push('\n');
-                }
-                text.push_str(&usage_line(&u, sid));
-            }
-            append_due(c, &sess, &mut text);
-            if !text.is_empty() {
-                emit("UserPromptSubmit", &text);
+            if let Some((sess, ev)) = turn_seen(c, input)? {
+                out.bound = true;
+                turn_packet(c, &sess, ev, input, out)?;
             }
         }
         "SubagentStart" => {
@@ -242,7 +304,8 @@ fn handle(c: &mut Client, event: &str, input: &Value) -> Res {
             let cid = child["session"]["id"].as_str().unwrap_or("").to_string();
             record(c, Some(&cid), &profile().kind("SubagentStart"), false, json!({"agent_type": s(input, "agent_type")}));
             let r = c.call("context/recall", json!({"session_id": cid, "event": "subagent.start", "record_presentation": true}))?;
-            emit("SubagentStart", &render_packet(&r["packet"], Some(&profile().bridge_cmd())));
+            out.bound = true;
+            out.emit(&packet_text(&r["packet"]));
         }
         "SubagentStop" => {
             let Some(agent_id) = s(input, "agent_id") else { return Ok(()) };
@@ -259,7 +322,7 @@ fn handle(c: &mut Client, event: &str, input: &Value) -> Res {
                 if !already_nudged && profile().env("CHILD_NUDGE").as_deref() != Some("0") {
                     // Ask once, at the moment it matters, instead of the user prompting for it.
                     record(c, Some(&cid), "nudge.checkpoint", false, json!({"at": "SubagentStop"}));
-                    block(&format!(
+                    out.block(&format!(
                         "RCP: before you finish, record what you did under your own RCP session id {cid}: run `{} checkpoint --session {cid} --goal \"...\" --decision \"...\" --why \"...\" --verified \"...\" --unverified \"...\" --next \"...\"` (omit what you do not know), then finish.",
                         profile().bridge_cmd()
                     ));
@@ -273,6 +336,7 @@ fn handle(c: &mut Client, event: &str, input: &Value) -> Res {
         "PreCompact" | "PostCompact" | "SessionEnd" => {
             let Some(sess) = session_for(c, input)? else { return Ok(()) };
             if sess["bound"].as_bool().unwrap_or(false) {
+                out.bound = true;
                 let mut d = json!({});
                 for k in ["trigger", "reason"] {
                     if let Some(v) = s(input, k) {
@@ -300,7 +364,7 @@ fn handle(c: &mut Client, event: &str, input: &Value) -> Res {
                     let turns = turns_since_checkpoint(c, sid);
                     if turns > 0 {
                         record(c, Some(sid), "nudge.checkpoint", false, json!({"at": "Stop", "reason": "usage", "usage": u.to_json(), "turns_since_checkpoint": turns}));
-                        block(&format!(
+                        out.block(&format!(
                             "RCP: {} {turns} turn(s) since the last checkpoint. Highest priority, before anything else: save one now with `{} checkpoint --session {sid} ...` with what you actually know. It syncs to Pier immediately, so no work from this session is lost if the limit stops it.",
                             usage_state(&u),
                             profile().bridge_cmd()
@@ -313,7 +377,7 @@ fn handle(c: &mut Client, event: &str, input: &Value) -> Res {
                 let turns = turns_since_checkpoint(c, sid);
                 if turns >= every {
                     record(c, Some(sid), "nudge.checkpoint", false, json!({"at": "Stop", "turns_since_checkpoint": turns}));
-                    block(&format!(
+                    out.block(&format!(
                         "RCP: {turns} turns since this session last saved a checkpoint. If the work state changed, run `{} checkpoint --session {sid} ...` with what you actually know (goal, decisions with why, tried with why ruled out, verified, unverified, next); if nothing changed, just stop.",
                         profile().bridge_cmd()
                     ));
@@ -361,7 +425,7 @@ fn handle(c: &mut Client, event: &str, input: &Value) -> Res {
     Ok(())
 }
 
-fn spool(input: &Value, event: &str, err: &str) {
+pub(super) fn spool(input: &Value, event: &str, err: &str) {
     let dir = default_home().join("spool").join(profile().client);
     if std::fs::create_dir_all(&dir).is_err() {
         return;
@@ -374,7 +438,7 @@ fn spool(input: &Value, event: &str, err: &str) {
 }
 
 /// Turn spooled "adapter could not reach the runtime" records into gap events.
-fn replay_spool(c: &mut Client) {
+pub(super) fn replay_spool(c: &mut Client) {
     let dir = default_home().join("spool").join(profile().client);
     let Ok(rd) = std::fs::read_dir(&dir) else { return };
     let mut files: Vec<_> = rd.flatten().map(|e| e.path()).filter(|p| p.extension().is_some_and(|x| x == "json")).collect();

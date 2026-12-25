@@ -11,11 +11,10 @@
 //!                         [--not-before RFC3339] [--supersedes MEM --base-revision N] TEXT...
 //!   <adapter> complete   --session S --memory M --revision N --note TEXT
 
-use super::{connect, profile};
+use super::{connect, packet_text, profile};
 use crate::client::{default_home, socket_path, ClientError};
 use crate::client::Client;
 use crate::ids::fnv64;
-use crate::render::render_packet;
 use serde_json::{json, Value};
 use std::io::Read;
 
@@ -69,9 +68,9 @@ pub fn run(cmd: &str, args: &[String]) {
         if let ClientError::Io(io) = &e {
             if io.raw_os_error() == Some(libc::EPERM) {
                 die(&format!(
-                    "the sandbox blocked the RCP socket {}; NOTHING was saved. Tell the user: their agent sandbox must allow this one socket \
-                     (for Codex, `rcp-codex settings` prints a permission profile that allows it while keeping the internet blocked).",
-                    socket_path(&default_home()).display()
+                    "the sandbox blocked the RCP socket {}; NOTHING was saved. Tell the user: their agent sandbox must allow this one socket ({}).",
+                    socket_path(&default_home()).display(),
+                    profile().sandbox_help
                 ));
             }
         }
@@ -83,7 +82,7 @@ pub fn run(cmd: &str, args: &[String]) {
         "recall" => {
             let ev = get(&flags, "event").unwrap_or("turn");
             let r = c.call("context/recall", json!({"session_id": sid, "event": ev})).unwrap_or_else(|e| die(&e.to_string()));
-            render_packet(&r["packet"], Some(&profile().bridge_cmd()))
+            packet_text(&r["packet"])
         }
         "propose" => {
             let text = pos.join(" ");

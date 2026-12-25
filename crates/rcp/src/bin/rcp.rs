@@ -30,8 +30,9 @@ const USAGE: &str = "usage: rcp [--json] <command>
   handoff-ref --session S                   single-use reference for launching a separate session
   sync <status|flush|pull> [--path P]
 
-  setup [claude] [codex] [service]          wire the hooks and keep rcpd running (default: all that apply)
-  setup remove [claude] [codex] [service]   take RCP's entries and the service out again
+  setup [claude] [codex] [cursor] [antigravity] [service]
+                                           wire the hooks and keep rcpd running (default: all that apply)
+  setup remove [any of the above]           take RCP's entries and the service out again
   pier login [--url URL]                    paste a Pier API key (stored in $RCP_HOME/pier.json, 0600)
   pier link <pier-project> [--path P | --project ID]   which Pier project this RCP project syncs to
   pier status | pier logout
@@ -414,10 +415,10 @@ fn setup(a: &Args) {
     let words: Vec<&str> = a.pos.iter().skip(1).map(String::as_str).collect();
     let remove = words.contains(&"remove");
     let named: Vec<&str> = words.iter().copied().filter(|w| *w != "remove").collect();
-    if let Some(w) = named.iter().find(|w| !["claude", "codex", "service"].contains(w)) {
-        die(&format!("unknown setup part {w}: use claude, codex or service"));
+    if let Some(w) = named.iter().find(|w| !["claude", "codex", "cursor", "antigravity", "service"].contains(w)) {
+        die(&format!("unknown setup part {w}: use claude, codex, cursor, antigravity or service"));
     }
-    let want = |p: &str, bin: &str| if named.is_empty() { remove || p == "service" || setup::has(bin) } else { named.contains(&p) };
+    let want = |p: &str| if named.is_empty() { remove || p == "service" || setup::installed(p) } else { named.contains(&p) };
     let mut ok = true;
     let mut report = |r: Result<String, String>| match r {
         Ok(m) => println!("  {m}"),
@@ -429,18 +430,24 @@ fn setup(a: &Args) {
     if named.is_empty() {
         report(setup::link_bins(remove));
     }
-    if want("service", "") {
+    if want("service") {
         report(setup::service(&default_home(), remove));
     }
-    if want("claude", "claude") {
+    if want("claude") {
         report(setup::claude(remove));
     }
-    if want("codex", "codex") {
+    if want("codex") {
         report(setup::codex(remove));
+    }
+    if want("cursor") {
+        report(setup::cursor(remove));
+    }
+    if want("antigravity") {
+        report(setup::antigravity(remove));
     }
     if !remove && ok {
         println!(
-            "\nNext, in each repo you want remembered:\n  rcp project bind .\n\nTo share memory with Pier (optional; you type the key, never an agent):\n  rcp pier login\n  rcp pier link <git remote or Pier project> --path .\n  rcp project sync on --path .\n\nRestart Claude Code or Codex to load the hooks."
+            "\nNext, in each repo you want remembered:\n  rcp project bind .\n\nTo share memory with Pier (optional; you type the key, never an agent):\n  rcp pier login\n  rcp pier link <git remote or Pier project> --path .\n  rcp project sync on --path .\n\nRestart your agent apps to load the hooks."
         );
     }
     if !ok {

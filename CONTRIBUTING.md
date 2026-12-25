@@ -44,8 +44,8 @@ required for most PRs.
 | `SPEC.md`, `schemas/` | wire protocol (JSON-RPC 2.0 over a Unix socket) |
 | `crates/rcp/src/store.rs` | SQLite implementation of every method |
 | `crates/rcp/src/server.rs` | socket server, roles, peer checks |
-| `crates/rcp/src/adapter/` | lifecycle adapter shared by Claude Code and Codex |
-| `crates/rcp/src/bin/` | `rcpd`, `rcp`, `rcp-claude`, `rcp-codex` |
+| `crates/rcp/src/adapter/` | lifecycle adapters: shared behaviour in `hook.rs`, one translation file per app that needs it |
+| `crates/rcp/src/bin/` | `rcpd`, `rcp`, `rcp-claude`, `rcp-codex`, `rcp-cursor`, `rcp-antigravity` |
 | `crates/rcp-probe/` | independent client built only from the spec; keep it free of `rcp_core` |
 | `crates/rcp/tests/` | end-to-end behaviour tests |
 
@@ -55,7 +55,7 @@ required for most PRs.
    is enough) and note the version.
 2. If it matches the existing hook contract, add a `Profile` in
    `crates/rcp/src/adapter/mod.rs` and a small binary. Otherwise add a
-   translation layer, not special cases inside the store.
+   translation layer (see `cursor.rs`), not special cases inside the store.
 3. Add tests in `crates/rcp/tests/` using the captured payload shapes.
 4. Document the boundary in the README: which events fire, what can be
    injected, and sandbox or trust limits.

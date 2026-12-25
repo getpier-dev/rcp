@@ -12,6 +12,8 @@ use std::time::{Duration, Instant};
 pub const RCPD: &str = env!("CARGO_BIN_EXE_rcpd");
 pub const HOOK: &str = env!("CARGO_BIN_EXE_rcp-claude");
 pub const CODEX: &str = env!("CARGO_BIN_EXE_rcp-codex");
+pub const CURSOR: &str = env!("CARGO_BIN_EXE_rcp-cursor");
+pub const ANTIGRAVITY: &str = env!("CARGO_BIN_EXE_rcp-antigravity");
 pub const CLI: &str = env!("CARGO_BIN_EXE_rcp");
 
 pub struct H {
@@ -138,8 +140,8 @@ impl H {
         self.hook_bin(HOOK, input, env)
     }
 
-    /// Run a given adapter binary's `hook` command (rcp-claude or rcp-codex).
-    pub fn hook_bin(&self, bin: &str, input: Value, env: &[(&str, &str)]) -> Option<String> {
+    /// Run an adapter binary's `hook` command and return exactly what it printed.
+    pub fn hook_raw(&self, bin: &str, input: &Value, env: &[(&str, &str)]) -> String {
         let mut cmd = Command::new(bin);
         cmd.arg("hook").env("RCP_HOME", &self.home).env_remove("RCP_SOCKET").env_remove("RCP_HANDOFF_REF");
         for (k, v) in env {
@@ -149,7 +151,18 @@ impl H {
         child.stdin.take().unwrap().write_all(input.to_string().as_bytes()).unwrap();
         let out = child.wait_with_output().unwrap();
         assert!(out.status.success(), "hook must always exit 0: {:?}", out);
-        let s = String::from_utf8_lossy(&out.stdout);
+        String::from_utf8(out.stdout).unwrap()
+    }
+
+    /// The same for an app whose hooks must always answer with one JSON object.
+    pub fn hook_json(&self, bin: &str, input: &Value) -> Value {
+        let s = self.hook_raw(bin, input, &[]);
+        serde_json::from_str(s.trim()).unwrap_or_else(|e| panic!("bad hook output {s}: {e}"))
+    }
+
+    /// Run a Claude-style adapter's hook (rcp-claude or rcp-codex); returns the injected text.
+    pub fn hook_bin(&self, bin: &str, input: Value, env: &[(&str, &str)]) -> Option<String> {
+        let s = self.hook_raw(bin, &input, env);
         if s.trim().is_empty() {
             return None;
         }
@@ -177,6 +190,11 @@ impl H {
     pub fn bridge_cmd(&self, bin: &str, cwd: &Path, args: &[&str]) -> (bool, String) {
         let o = Command::new(bin).args(args).env("RCP_HOME", &self.home).env_remove("RCP_SOCKET").current_dir(cwd).output().unwrap();
         (o.status.success(), format!("{}{}", String::from_utf8_lossy(&o.stdout), String::from_utf8_lossy(&o.stderr)))
+    }
+
+    pub fn kinds(&self, sid: &str) -> Vec<String> {
+        let ev = self.bridge().call("events/list", json!({"session_id": sid})).unwrap();
+        ev["events"].as_array().unwrap().iter().filter_map(|e| e["kind"].as_str().map(String::from)).collect()
     }
 
     pub fn rcp_session(&self, client: &str, ext: &str) -> Value {

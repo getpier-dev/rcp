@@ -1,18 +1,29 @@
-//! Lifecycle adapter for agent CLIs whose hooks follow the Claude-Code-style
-//! contract (JSON on stdin; `hookSpecificOutput.additionalContext` to inject;
-//! `decision: block` on Stop/SubagentStop). Verified against Claude Code
-//! 2.1.337 and Codex CLI 0.167.0. Each CLI is a `Profile`; the binaries
-//! `rcp-claude` and `rcp-codex` only select one.
+//! Lifecycle adapters for agent apps. `hook` holds the shared behaviour, written for the
+//! Claude-Code-style contract (JSON on stdin; `hookSpecificOutput.additionalContext` to
+//! inject; `decision: block` on Stop/SubagentStop), which Codex shares. Verified against
+//! Claude Code 2.1.337 and Codex CLI 0.167.0. `cursor` and `antigravity` translate their
+//! app's hooks into it. Each app is a `Profile`; the `rcp-<app>` binaries only select one.
 //!
 //! The adapter always connects with the bridge role and never reads the user token.
 
+pub mod antigravity;
 pub mod bridge;
+pub mod cursor;
 pub mod hook;
+mod state;
 pub mod usage;
 
 use crate::client::{default_home, socket_path, Client, ClientError};
 use std::sync::OnceLock;
 use std::time::Duration;
+
+/// The hook format an app speaks.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum Dialect {
+    Claude,
+    Cursor,
+    Antigravity,
+}
 
 pub struct Profile {
     /// `client` value sent in sessions/register (part of a session's stable identity).
@@ -24,6 +35,11 @@ pub struct Profile {
     /// Prefix of tuning environment variables, e.g. `RCP_CLAUDE_NUDGE_TURNS`.
     pub env_prefix: &'static str,
     pub label: &'static str,
+    pub dialect: Dialect,
+    /// How the model can still save when the app's command sandbox blocks RCP's socket.
+    pub sandbox_help: &'static str,
+    /// The sandbox is on by default and blocks the socket: tell the model with every packet.
+    pub sandboxed: bool,
 }
 
 pub const CLAUDE: Profile = Profile {
@@ -32,6 +48,9 @@ pub const CLAUDE: Profile = Profile {
     bin: "rcp-claude",
     env_prefix: "RCP_CLAUDE",
     label: "Claude Code",
+    dialect: Dialect::Claude,
+    sandbox_help: "allow this one socket in the sandbox settings",
+    sandboxed: false,
 };
 
 pub const CODEX: Profile = Profile {
@@ -40,6 +59,31 @@ pub const CODEX: Profile = Profile {
     bin: "rcp-codex",
     env_prefix: "RCP_CODEX",
     label: "Codex",
+    dialect: Dialect::Claude,
+    sandbox_help: "`rcp-codex settings` prints a permission profile that allows it while keeping the internet blocked",
+    sandboxed: false,
+};
+
+pub const CURSOR: Profile = Profile {
+    client: "cursor",
+    event_prefix: "cursor",
+    bin: "rcp-cursor",
+    env_prefix: "RCP_CURSOR",
+    label: "Cursor",
+    dialect: Dialect::Cursor,
+    sandbox_help: "run the same command again outside the sandbox and let the user approve it; they can add the command, with its full path, to Cursor's allowlist to stop being asked",
+    sandboxed: true,
+};
+
+pub const ANTIGRAVITY: Profile = Profile {
+    client: "antigravity",
+    event_prefix: "antigravity",
+    bin: "rcp-antigravity",
+    env_prefix: "RCP_ANTIGRAVITY",
+    label: "Antigravity",
+    dialect: Dialect::Antigravity,
+    sandbox_help: "run the same command again with BypassSandbox and let the user approve it; they can add an allow rule for the command, with its full path, in Antigravity's permissions to stop being asked",
+    sandboxed: true,
 };
 
 static PROFILE: OnceLock<&'static Profile> = OnceLock::new();
@@ -73,6 +117,18 @@ impl Profile {
     }
 }
 
+/// A packet as text for the model, with how to write back from this app.
+pub fn packet_text(packet: &serde_json::Value) -> String {
+    let p = profile();
+    let text = crate::render::render_packet(packet, Some(&p.bridge_cmd()));
+    match text.strip_suffix("</rcp-memory>") {
+        Some(body) if p.sandboxed => {
+            format!("{body}{}'s command sandbox can block these commands. If one fails there, nothing was saved: {}.\n</rcp-memory>", p.label, p.sandbox_help)
+        }
+        _ => text,
+    }
+}
+
 pub fn connect() -> Result<Client, ClientError> {
     let home = default_home();
     let p = profile();
@@ -82,6 +138,28 @@ pub fn connect() -> Result<Client, ClientError> {
         .and_then(|v| v.parse().ok())
         .unwrap_or(3000u64);
     Client::open(&socket_path(&home), p.bin, None, Duration::from_millis(timeout))
+}
+
+/// The folder a session works in, for apps that can have several open. It is the first one,
+/// unless only another is bound. When others belong to different projects, nothing is guessed.
+fn project_dir(c: &mut Client, dirs: &[String]) -> Option<String> {
+    let first = dirs.first()?;
+    if dirs.len() == 1 {
+        return Some(first.clone());
+    }
+    let mut found: Vec<(String, &String)> = vec![];
+    for d in dirs {
+        let r = c.call("projects/resolve", serde_json::json!({"path": d})).ok();
+        if let Some(id) = r.as_ref().and_then(|r| r["project"]["id"].as_str()) {
+            if d == first {
+                return Some(d.clone());
+            }
+            if !found.iter().any(|(f, _)| f == id) {
+                found.push((id.into(), d));
+            }
+        }
+    }
+    Some(if found.len() == 1 { found[0].1 } else { first }.clone())
 }
 
 /// Entry point for an adapter binary. Returns false if `cmd` is not an adapter command.

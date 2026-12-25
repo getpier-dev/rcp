@@ -1,4 +1,4 @@
-//! `rcp setup`: wire RCP into Claude Code and Codex and keep `rcpd` running, in one step.
+//! `rcp setup`: wire RCP into Claude Code, Codex, Cursor and Antigravity and keep `rcpd` running, in one step.
 //!
 //! It only adds RCP's own entries and leaves everything else in the files as it was. Each file it
 //! changes is copied to `<file>.rcp-backup` first, and `rcp setup --remove` takes RCP's entries
@@ -13,14 +13,6 @@ use std::process::Command;
 
 pub const LABEL: &str = "dev.getpier.rcpd";
 
-/// Which parts to set up. With none named, every part whose tool is installed.
-#[derive(Debug, Default, Clone, Copy)]
-pub struct Parts {
-    pub claude: bool,
-    pub codex: bool,
-    pub service: bool,
-}
-
 fn home() -> PathBuf {
     std::env::var_os("HOME").map(PathBuf::from).unwrap_or_else(|| PathBuf::from("/"))
 }
@@ -33,9 +25,30 @@ pub fn codex_hooks_path() -> PathBuf {
     std::env::var_os("CODEX_HOME").map(PathBuf::from).unwrap_or_else(|| home().join(".codex")).join("hooks.json")
 }
 
-/// The binaries live together; setup points hooks at the ones next to this `rcp`.
+pub fn cursor_hooks_path() -> PathBuf {
+    home().join(".cursor/hooks.json")
+}
+
+/// Shared by Antigravity's app, CLI and IDE.
+pub fn antigravity_hooks_path() -> PathBuf {
+    home().join(".gemini/config/hooks.json")
+}
+
+/// Is this app on the machine? Cursor and Antigravity are often installed without a command.
+pub fn installed(part: &str) -> bool {
+    let any = |dirs: &[&str]| dirs.iter().any(|d| home().join(d).is_dir());
+    let app = |name: &str| cfg!(target_os = "macos") && Path::new("/Applications").join(name).is_dir();
+    match part {
+        "cursor" => has("cursor") || any(&[".cursor"]) || app("Cursor.app"),
+        "antigravity" => has("agy") || any(&[".gemini/antigravity", ".gemini/antigravity-cli", ".gemini/antigravity-ide"]) || app("Antigravity.app"),
+        p => has(p),
+    }
+}
+
+/// The binaries live together; setup points hooks at the ones next to this `rcp`, not at the
+/// links to them in ~/.local/bin, where a newly added one would be missing.
 pub fn bin_dir() -> PathBuf {
-    std::env::current_exe().ok().and_then(|p| p.parent().map(Path::to_path_buf)).unwrap_or_else(|| PathBuf::from("."))
+    std::env::current_exe().ok().map(|p| p.canonicalize().unwrap_or(p)).and_then(|p| p.parent().map(Path::to_path_buf)).unwrap_or_else(|| PathBuf::from("."))
 }
 
 fn ours(v: &Value, marker: &str) -> bool {
@@ -211,6 +224,53 @@ pub fn codex(remove: bool) -> Result<String, String> {
     ))
 }
 
+pub fn cursor(remove: bool) -> Result<String, String> {
+    let path = cursor_hooks_path();
+    let mut v = read_json(&path)?;
+    if remove {
+        let n = strip_hooks(&mut v, "rcp-cursor");
+        write_json(&path, &v)?;
+        return Ok(format!("Cursor: removed {n} RCP hooks from {}", path.display()));
+    }
+    let add = adapter_json("rcp-cursor")?;
+    merge_hooks(&mut v, &add["hooks"], "rcp-cursor");
+    v.as_object_mut().unwrap().entry("version").or_insert(add["version"].clone());
+    write_json(&path, &v)?;
+    Ok(format!(
+        "Cursor: hooks added to {}. Cursor's sandbox asks you before the model can save a checkpoint; \
+         add {} to its command allowlist to stop being asked.",
+        path.display(),
+        bin_dir().join("rcp-cursor").display()
+    ))
+}
+
+/// Antigravity's file maps a group's name to its hooks; ours is one group.
+pub fn antigravity(remove: bool) -> Result<String, String> {
+    use crate::adapter::antigravity::GROUP;
+    let path = antigravity_hooks_path();
+    let mut v = read_json(&path)?;
+    let Some(o) = v.as_object_mut() else { return Err(format!("{} isn't a JSON object; fix it and run setup again", path.display())) };
+    let mine = o.get(GROUP).is_some_and(|g| ours(g, "rcp-antigravity"));
+    if remove {
+        if mine {
+            o.remove(GROUP);
+        }
+        write_json(&path, &v)?;
+        return Ok(format!("Antigravity: removed {} RCP hook group from {}", i32::from(mine), path.display()));
+    }
+    if o.contains_key(GROUP) && !mine {
+        return Err(format!("{} already has a hook group named {GROUP} that isn't RCP's; rename it and run setup again", path.display()));
+    }
+    o.insert(GROUP.into(), adapter_json("rcp-antigravity")?[GROUP].clone());
+    write_json(&path, &v)?;
+    Ok(format!(
+        "Antigravity: hooks added to {}. Its sandbox asks you before the model can save a checkpoint; \
+         allow command({}) in its permissions to stop being asked.",
+        path.display(),
+        bin_dir().join("rcp-antigravity").display()
+    ))
+}
+
 fn plist(rcpd: &Path, home: &Path) -> String {
     let xml = |p: &Path| p.display().to_string().replace('&', "&amp;").replace('<', "&lt;").replace('>', "&gt;");
     let log = home.join("rcpd.log");
@@ -297,7 +357,7 @@ pub fn service(rcp_home: &Path, remove: bool) -> Result<String, String> {
     }
 }
 
-pub const BINS: [&str; 5] = ["rcp", "rcpd", "rcp-claude", "rcp-codex", "rcp-probe"];
+pub const BINS: [&str; 7] = ["rcp", "rcpd", "rcp-claude", "rcp-codex", "rcp-cursor", "rcp-antigravity", "rcp-probe"];
 
 /// Link the binaries into ~/.local/bin, so `rcp` works in any terminal. Links that point
 /// somewhere other than these binaries are left alone.

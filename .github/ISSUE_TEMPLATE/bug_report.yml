@@ -11,7 +11,7 @@ body:
     id: component
     attributes:
       label: Component
-      options: [rcpd (runtime), rcp (user CLI), rcp-claude (Claude Code adapter), rcp-codex (Codex adapter), rcp-probe, SPEC / schema, demo scripts]
+      options: [rcpd (runtime), rcp (user CLI), rcp-claude (Claude Code adapter), rcp-codex (Codex adapter), rcp-cursor (Cursor adapter), rcp-antigravity (Antigravity adapter), rcp-probe, SPEC / schema, demo scripts]
     validations:
       required: true
   - type: textarea

@@ -11,6 +11,8 @@
 [![Platforms](https://img.shields.io/badge/platform-macOS%20%7C%20Linux-lightgrey.svg)](#install)
 [![Claude Code](https://img.shields.io/badge/Claude%20Code-adapter-d97757.svg)](#claude-code)
 [![Codex CLI](https://img.shields.io/badge/Codex%20CLI-adapter-10a37f.svg)](#codex-cli)
+[![Cursor](https://img.shields.io/badge/Cursor-preview-555555.svg)](#cursor)
+[![Antigravity](https://img.shields.io/badge/Antigravity-preview-4285f4.svg)](#antigravity)
 [![No MCP](https://img.shields.io/badge/MCP-not%20required-success.svg)](#how-it-works)
 
 [Spec](SPEC.md) · [Schema](schemas/rcp-0.1.schema.json) · [Contributing](CONTRIBUTING.md) · [Security](SECURITY.md)
@@ -47,7 +49,7 @@ restart, to a delegated agent before it starts, at handoff, and across tools.
 - **Honest about gaps.** A missing reason stays `null`. An outage, an unlinked child
   or a usage limit that cut a session off is reported, never papered over.
 - **Fast.** About 3 ms per hook including process spawn.
-- **Works across tools.** Claude Code and Codex CLI share the same records.
+- **Works across tools.** Claude Code, Codex CLI, Cursor and Antigravity share the same records.
 
 ## Three kinds of record
 
@@ -70,11 +72,14 @@ flowchart LR
       D[(rcpd<br/>SQLite)]
       A1[rcp-claude hook] <-- JSON-RPC over Unix socket --> D
       A2[rcp-codex hook] <-- JSON-RPC over Unix socket --> D
+      A3[rcp-cursor / rcp-antigravity hook] <-- JSON-RPC over Unix socket --> D
     end
     CC[Claude Code] -- "SessionStart / SubagentStart / prompt" --> A1
     A1 -- "&lt;rcp-memory&gt; context" --> CC
     CX[Codex CLI] -- same hooks --> A2
     A2 -- "&lt;rcp-memory&gt; context" --> CX
+    CA[Cursor, Antigravity] -- their own hooks --> A3
+    A3 -- "&lt;rcp-memory&gt; context" --> CA
     CC -. "rcp-claude checkpoint" .-> D
     CX -. "rcp-codex checkpoint" .-> D
 ```
@@ -96,18 +101,19 @@ cargo build --release --workspace
 export PATH=$PWD/target/release:$PATH
 ```
 
-This builds `rcpd` (runtime), `rcp` (your CLI), `rcp-claude`, `rcp-codex`
-(adapters) and `rcp-probe` (reference client).
+This builds `rcpd` (runtime), `rcp` (your CLI), `rcp-claude`, `rcp-codex`,
+`rcp-cursor`, `rcp-antigravity` (adapters) and `rcp-probe` (reference client).
 
 To use it every day, run `rcp setup` once:
 
 ```bash
-./target/release/rcp setup        # or: rcp setup claude | codex | service
+./target/release/rcp setup        # or: rcp setup claude | codex | cursor | antigravity | service
 ```
 
 It links the binaries into `~/.local/bin` and keeps `rcpd` running at login (a LaunchAgent on
-macOS, a systemd user service on Linux). It also adds the hooks to `~/.claude/settings.json` and
-`~/.codex/hooks.json`, keeping your own and saving a `.rcp-backup` copy first. Codex still asks you
+macOS, a systemd user service on Linux). It also adds the hooks for each app it finds
+(`~/.claude/settings.json`, `~/.codex/hooks.json`, `~/.cursor/hooks.json`,
+`~/.gemini/config/hooks.json`), keeping your own and saving a `.rcp-backup` copy first. Codex still asks you
 to trust new hooks (`/hooks`). `rcp setup remove` undoes all of it. Then bind each repo:
 `rcp project bind .`
 
@@ -135,8 +141,11 @@ reads the same state as a separate client.
 |---|---|---|---|---|---|---|
 | Claude Code | 2.1.337 | ✅ hooks | ✅ shell bridge | ✅ scoped, own identity | ✅ `SessionStart(compact)` | ✅ `StopFailure` + opt-in status line |
 | Codex CLI | 0.167.0 | ✅ hooks | ✅ with the printed sandbox profile | ✅ scoped, own identity | ✅ auto-compaction | ✅ rollout `rate_limits` |
+| Cursor (preview) | not yet run live | hooks, from Cursor's docs | shell bridge, outside the sandbox | ➖ no hook reaches them | with the next tool result | ➖ not exposed |
+| Antigravity (preview) | 2.43.1 (hooks run live; restore after a compaction only replayed from its logs) | hooks | shell bridge, outside the sandbox | scoped, own identity | before the next model call | ➖ not exposed |
 
-Support is claimed only for the versions tested. Each client's boundary is
+Support is claimed only for the versions tested. A preview adapter passes its tests,
+but part of it hasn't been confirmed in the running app yet; the table says which. Each client's boundary is
 documented below; please [open an issue](https://github.com/getpier-dev/rcp/issues/new/choose)
 to request another client.
 
@@ -195,12 +204,59 @@ sandbox permission profile. It never trusts hooks for you.
   the proxy, `curl` gets a 403 and the socket works. `sandbox_mode` or
   `--sandbox` override this profile.
 
+### Cursor
+
+`rcp setup cursor` adds the hooks to `~/.cursor/hooks.json`; `rcp-cursor settings` only prints them.
+
+| Cursor hook | RCP action |
+|---|---|
+| `sessionStart` | register the chat (its `conversation_id`), inject the packet as `additional_context` |
+| `beforeSubmitPrompt` | record the turn. This hook can't add context, so a changed rule or a `handoff` is queued |
+| `postToolUse` | inject what is queued. With nothing queued it returns without asking `rcpd` |
+| `preCompact` | record it and queue a full packet |
+| `stop` | flush the opt-in sink; ask once for a checkpoint after N turns (`RCP_CURSOR_NUDGE_TURNS`), or show the commitments of a handoff that used no tool, as `followup_message` |
+
+**Boundaries:**
+
+* **Late by one tool call.** After a compaction, or when you revise a rule mid-chat, the model
+  sees it with its next tool result. A turn without tools doesn't get it.
+* **Subagents** get no packet: `subagentStart` can only allow or deny, and `subagentStop` doesn't
+  say which one stopped.
+* **Claude Code's hooks.** Cursor also runs the hooks in `~/.claude/settings.json`. `rcp-claude`
+  recognises Cursor and leaves those chats to `rcp-cursor`, so set up both.
+* **Terminal app.** Cursor's terminal app reads the same file but ignores what these hooks
+  print, so nothing can be restored there.
+* **Sandbox:** Cursor's command sandbox blocks the socket. The packet tells the model to run
+  the command again outside it, which you approve. Allowlist the path `rcp setup cursor` prints to
+  stop being asked.
+
+### Antigravity
+
+`rcp setup antigravity` adds a hook group named `rcp` to `~/.gemini/config/hooks.json`, which the
+app, its CLI and its IDE share; `rcp-antigravity settings` only prints it.
+
+| Antigravity hook | RCP action |
+|---|---|
+| `PreInvocation` (before every model call) | first call: register the chat (its `conversationId`) and inject the packet with `injectSteps`. New prompt: record the turn, inject only changes, or everything on `handoff`. After a compaction: inject the full packet. Otherwise return without asking `rcpd` |
+| `Stop` | flush the opt-in sink; ask once for a checkpoint after N turns (`RCP_ANTIGRAVITY_NUDGE_TURNS`) with `decision: continue`; record a turn that ended in an error |
+
+**Boundaries:**
+
+* **Prompts and compactions** have no hook of their own. RCP finds them in the conversation's
+  `transcript.jsonl`, whose path the hook gets, as `USER_INPUT` and `CHECKPOINT` entries. It reads
+  only what was added and keeps only the entries' types. That format isn't documented, so it may
+  change; if the log can't be read, compactions go unnoticed.
+* **Subagents** are linked to their top-level chat (`rootConversationId`), not to a subagent in between.
+* **Sandbox:** as in Cursor. Add the allow rule `rcp setup antigravity` prints to stop being asked.
+
+Both adapters keep one small file per chat under `$RCP_HOME/hooks/` with what is still to be shown.
+It holds no prompt text and no memory.
+
 ## Sync with Pier (optional)
 
 RCP works fully on one machine with no account. [Pier](https://getpier.dev/rcp)
 is a hosted place to keep the same memory across machines, and to share it with agents
-RCP has no adapter for (Cursor, Copilot, Gemini CLI, ChatGPT, Grok: they reach Pier
-over MCP).
+RCP has no adapter for (Copilot, Gemini CLI, ChatGPT, Grok: they reach Pier over MCP).
 
 ```sh
 rcp pier login                       # paste a key from getpier.dev/app/keys (shared-context scopes)
@@ -300,6 +356,7 @@ crates/rcp/            runtime library + binaries
   src/bin/rcp.rs         your CLI (user role)
   src/bin/rcp-claude/    Claude Code profile
   src/bin/rcp-codex.rs   Codex CLI profile
+  src/bin/rcp-cursor.rs, rcp-antigravity.rs
   tests/                 end-to-end tests
 crates/rcp-probe/      independent minimal client written only from SPEC.md
 demo/                  live demos against the real CLIs
