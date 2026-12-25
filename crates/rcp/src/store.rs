@@ -1101,6 +1101,8 @@ impl Store {
         let mut instructions = vec![];
         let mut eligible = vec![];
         let mut deferred = 0usize;
+        // Still in force, only not due at this event.
+        let mut waiting = vec![];
         for m in mems.into_iter().filter(|m| applies(&m.scope, &s)) {
             if m.kind == "instruction" {
                 instructions.push(m);
@@ -1116,6 +1118,7 @@ impl Store {
                     eligible.push(m);
                 } else {
                     deferred += 1;
+                    waiting.push(format!("{}:{}", m.id, m.revision));
                 }
             }
         }
@@ -1130,13 +1133,13 @@ impl Store {
             .filter(|x| !x.is_empty())
             .map(|x| x.split(',').map(String::from).collect())
             .unwrap_or_default();
-        if delta && s.last_fingerprint.as_deref().unwrap_or("") == fp_s {
+        if delta && fp.iter().all(|f| prev.contains(f)) && prev.iter().all(|e| fp.contains(e) || waiting.contains(e)) {
             return Ok(json!({"unchanged": true, "packet": null}));
         }
         let mut withdrawn = vec![];
         for entry in &prev {
             let (id, rev) = entry.split_once(':').unwrap_or((entry, "0"));
-            if fp.iter().any(|f| f == entry) {
+            if fp.contains(entry) || waiting.contains(entry) {
                 continue;
             }
             if let Ok(m) = Self::get_memory(&tx, id) {
@@ -1263,8 +1266,7 @@ impl Store {
         if let Some((body, at)) = snap {
             let room = budget.saturating_sub(used);
             if room >= 400 {
-                let text: String = body.chars().take(room - 200).collect();
-                let cut = text.len() < body.len();
+                let (text, cut) = crate::snapshot::fit(&body, room - 200);
                 if cut {
                     complete = false;
                 }
@@ -1710,7 +1712,7 @@ impl Store {
         let now = self.clock.now_ms();
         match res {
             Ok(Some(body)) => {
-                let body: String = body.chars().take(16_000).collect();
+                let (body, _) = crate::snapshot::fit(&body, 16_000);
                 let tx = self.conn.transaction_with_behavior(TransactionBehavior::Immediate)?;
                 tx.execute("DELETE FROM pier_pull_errors WHERE project_id=?1", [project_id])?;
                 tx.execute(

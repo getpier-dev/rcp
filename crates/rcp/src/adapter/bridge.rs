@@ -6,7 +6,7 @@
 //!   <adapter> checkpoint --session S [--goal G] [--decision D [--why W]]...
 //!                         [--tried T [--why-ruled-out W]]... [--verified V]...
 //!                         [--unverified U]... [--next N]... [--event-id E] [--json FILE|-]
-//!   <adapter> recall     --session S [--event turn]
+//!   <adapter> recall     --session S [--event turn] [--budget CHARS]
 //!   <adapter> propose    --session S [--kind instruction|commitment] [--on EVENT]
 //!                         [--not-before RFC3339] [--supersedes MEM --base-revision N] TEXT...
 //!   <adapter> complete   --session S --memory M --revision N --note TEXT
@@ -24,6 +24,11 @@ fn die(m: &str) -> ! {
 }
 
 /// Ordered flag list, so `--why` binds to the `--decision` right before it.
+const FLAGS: &[&str] = &[
+    "session", "event", "event-id", "json", "budget", "goal", "decision", "why", "tried", "why-ruled-out", "verified", "unverified", "next", "none",
+    "kind", "on", "not-before", "supersedes", "base-revision", "memory", "revision", "note",
+];
+
 fn parse(args: &[String]) -> (Vec<(String, String)>, Vec<String>) {
     let mut flags = vec![];
     let mut pos = vec![];
@@ -31,6 +36,10 @@ fn parse(args: &[String]) -> (Vec<(String, String)>, Vec<String>) {
     while i < args.len() {
         if let Some(f) = args[i].strip_prefix("--") {
             let v = args.get(i + 1).cloned().unwrap_or_else(|| die(&format!("--{f} needs a value")));
+            // `--goal --next "x"` is a forgotten value, not a goal called "--next".
+            if v.strip_prefix("--").is_some_and(|n| FLAGS.contains(&n)) {
+                die(&format!("--{f} needs a value, but {v} came next; nothing was saved"));
+            }
             flags.push((f.to_string(), v));
             i += 2;
         } else {
@@ -81,7 +90,11 @@ pub fn run(cmd: &str, args: &[String]) {
         "checkpoint" => checkpoint(&mut c, &sid, &flags),
         "recall" => {
             let ev = get(&flags, "event").unwrap_or("turn");
-            let r = c.call("context/recall", json!({"session_id": sid, "event": ev})).unwrap_or_else(|e| die(&e.to_string()));
+            let mut p = json!({"session_id": sid, "event": ev});
+            if let Some(b) = get(&flags, "budget") {
+                p["budget_chars"] = json!(b.parse::<usize>().unwrap_or_else(|_| die("--budget must be a number of characters")));
+            }
+            let r = c.call("context/recall", p).unwrap_or_else(|e| die(&e.to_string()));
             packet_text(&r["packet"])
         }
         "propose" => {

@@ -74,3 +74,25 @@ fn odd_durations_are_refused_without_a_crash() {
         assert!(!ok && !out.contains("panicked"), "{d}: {out}");
     }
 }
+
+#[test]
+fn a_forgotten_value_does_not_swallow_the_next_flag() {
+    let (h, ws, sid) = bound();
+    let (ok, out) = h.bridge_cmd(HOOK, &ws, &["checkpoint", "--session", &sid, "--goal", "--next", "ship it"]);
+    assert!(!ok && out.contains("--goal needs a value"), "{out}");
+    let (ok, out) = h.bridge_cmd(HOOK, &ws, &["checkpoint", "--session", &sid, "--goal", "g", "--next", "--release builds"]);
+    assert!(ok, "text that only looks like a flag is kept: {out}");
+}
+
+#[test]
+fn an_outage_that_cannot_be_recorded_is_not_replayed_forever() {
+    let (h, ws, _) = bound();
+    let dir = h.home.join("spool/claude-code");
+    std::fs::create_dir_all(&dir).unwrap();
+    for i in 0..60 {
+        std::fs::write(dir.join(format!("{i:03}.json")), json!({"occurred_at": "2026-12-01T08:00:00Z", "hook_event_name": "Stop", "cwd": ws}).to_string()).unwrap();
+    }
+    std::fs::write(dir.join("999.json"), "{broken").unwrap();
+    h.session_start("s9", &ws, "startup").unwrap();
+    assert_eq!(dir.read_dir().unwrap().count(), 0);
+}

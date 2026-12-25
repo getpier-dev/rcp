@@ -12,6 +12,7 @@ pub mod render;
 pub mod server;
 pub mod setup;
 pub mod sink;
+mod snapshot;
 pub mod store;
 pub mod time;
 

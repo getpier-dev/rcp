@@ -4,7 +4,7 @@
 
 mod common;
 use common::*;
-use serde_json::json;
+use serde_json::{json, Value};
 use std::process::Command;
 
 // ------------------------------------------------------------------ 1. Remember
@@ -532,4 +532,50 @@ fn pier_state_is_pulled_only_with_sync_on_and_never_as_authority() {
     assert_eq!(r["packet"]["instructions"].as_array().unwrap().len(), 1, "a pull never adds instructions");
     let st = h.bridge().call("sync/status", json!({"project_id": pid})).unwrap();
     assert!(st["pulled_at"].is_string());
+}
+
+#[test]
+fn a_commitment_due_elsewhere_is_not_called_off_by_the_next_prompt() {
+    let h = H::new();
+    let ws = h.ws("repo");
+    let pid = h.bind(&ws);
+    h.commit_to(&pid, "Read the board first.", json!({"event": "session.start"}));
+    let c = h.commit_to(&pid, "List the tests you skipped.", json!({"event": "handoff"}));
+    assert!(h.session_start("s", &ws, "startup").unwrap().contains("Read the board"));
+    assert_eq!(h.prompt("s", &ws, "fix the parser"), None, "nothing changed");
+    assert!(h.prompt("s", &ws, "handoff").unwrap().contains("tests you skipped"));
+    assert_eq!(h.prompt("s", &ws, "one more thing"), None, "still open, so nothing was withdrawn");
+    // Really taken back: that is news.
+    h.prompt("s", &ws, "handoff").unwrap();
+    h.user().call("memory/revoke", json!({"memory_id": c["id"], "base_revision": 1})).unwrap();
+    assert!(h.prompt("s", &ws, "go on").unwrap().contains("REVOKED"));
+}
+
+#[test]
+fn what_did_not_fit_can_be_read_in_full() {
+    let h = H::new();
+    let ws = h.ws("repo");
+    h.bind(&ws);
+    let sid = sid_of(&h.session_start("s", &ws, "startup").unwrap());
+    let next = marker("BIG-NEXT");
+    let verified: Vec<Value> = (0..20).map(|i| json!({"text": format!("check {i} {}", "z".repeat(400))})).collect();
+    h.bridge().call("checkpoints/append", json!({"session_id": sid, "event_id": "big", "goal": "large", "verified": verified, "next": [{"text": next}]})).unwrap();
+    let p = h.session_start("s", &ws, "compact").unwrap();
+    assert!(!p.contains(&next) && p.contains("--budget 100000"), "says how to read the rest");
+    let (ok, all) = h.bridge_cmd(HOOK, &ws, &["recall", "--session", &sid, "--event", "session.compact", "--budget", "100000"]);
+    assert!(ok && all.contains(&next), "{all}");
+}
+
+#[test]
+fn a_long_pier_snapshot_still_shows_its_last_handoff() {
+    let h = H::with_mock(true);
+    let m = marker("LAST-NEXT");
+    let many: String = (0..80).map(|i| format!("- [d{i}] decision {i} {}\n", "x".repeat(200))).collect();
+    let md = format!("# Context: p\n\n## Decisions (confirmed by the person)\n{many}\n## Latest\n- 2026-12-25 10:00 codex — handoff\n  Done: a\n  Next: {m}\n- 2026-12-25 11:00 codex — tidied up\n");
+    std::fs::write(h.mock.clone().unwrap().join("pull.md"), md).unwrap();
+    let ws = h.ws("repo");
+    let pid = h.bind(&ws);
+    h.user().call("projects/setSync", json!({"project_id": pid, "sink": "pier", "enabled": true})).unwrap();
+    let p = h.session_start("s", &ws, "startup").unwrap();
+    assert!(p.contains(&m) && p.contains("shortened to fit"), "{p}");
 }
