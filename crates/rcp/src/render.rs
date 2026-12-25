@@ -166,9 +166,12 @@ you can propose memory changes but only the user can confirm them.\n",
     }
 
     if let Some(r) = packet["references"].as_array().filter(|a| !a.is_empty()) {
-        o.push_str("\n## Not shown to stay within budget (still in force; fetch by id)\n");
+        o.push_str("\n## Not shown to stay within budget (still in force)\n");
         for x in r {
             let _ = writeln!(o, "- {} {}", s(x, "type"), s(x, "id"));
+        }
+        if let Some(b) = bridge {
+            let _ = writeln!(o, "Read all of it before you rely on this packet: `{b} recall --session {sid} --event {event} --budget 100000`");
         }
     }
     let pending = packet["pending_proposals"].as_i64().unwrap_or(0);

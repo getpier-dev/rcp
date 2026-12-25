@@ -437,18 +437,26 @@ pub(super) fn spool(input: &Value, event: &str, err: &str) {
     let _ = std::fs::write(dir.join(name), rec.to_string());
 }
 
+const SPOOL_MAX: usize = 50;
+
 /// Turn spooled "adapter could not reach the runtime" records into gap events.
 pub(super) fn replay_spool(c: &mut Client) {
     let dir = default_home().join("spool").join(profile().client);
     let Ok(rd) = std::fs::read_dir(&dir) else { return };
     let mut files: Vec<_> = rd.flatten().map(|e| e.path()).filter(|p| p.extension().is_some_and(|x| x == "json")).collect();
     files.sort();
+    // A long outage says the same thing many times over; the newest are enough.
+    let old = files.len().saturating_sub(SPOOL_MAX);
+    for f in files.drain(..old) {
+        let _ = std::fs::remove_file(&f);
+    }
     for f in files {
         let Ok(txt) = std::fs::read_to_string(&f) else { continue };
-        let Ok(rec) = serde_json::from_str::<Value>(&txt) else {
-            let _ = std::fs::remove_file(&f);
+        // Whoever removes it reports it: hooks run in parallel, and each outage counts once.
+        if std::fs::remove_file(&f).is_err() {
             continue;
-        };
+        }
+        let Ok(rec) = serde_json::from_str::<Value>(&txt) else { continue };
         let mut sid = None;
         if let Some(ext) = rec["external_session_id"].as_str() {
             if let Ok(r) = c.call("sessions/register", json!({"client": profile().client, "external_id": ext, "cwd": rec["cwd"]})) {
@@ -464,8 +472,10 @@ pub(super) fn replay_spool(c: &mut Client) {
                 p["project_id"] = r["project"]["id"].clone();
             }
         }
-        if c.call("events/record", p).is_ok() {
-            let _ = std::fs::remove_file(&f);
+        // Gone again: keep it for next time. A record the runtime refuses would never go through.
+        if let Err(ClientError::Io(_)) = c.call("events/record", p) {
+            let _ = std::fs::write(&f, txt);
+            return;
         }
     }
 }

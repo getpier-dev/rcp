@@ -60,7 +60,8 @@ pub struct Client {
     reader: BufReader<UnixStream>,
     writer: UnixStream,
     next_id: u64,
-    line: String,
+    /// The reply being read. After a timeout it keeps what had arrived, so the rest still lines up.
+    line: Vec<u8>,
 }
 
 impl Client {
@@ -69,7 +70,7 @@ impl Client {
         s.set_read_timeout(Some(timeout))?;
         s.set_write_timeout(Some(timeout))?;
         let writer = s.try_clone()?;
-        Ok(Client { reader: BufReader::new(s), writer, next_id: 1, line: String::new() })
+        Ok(Client { reader: BufReader::new(s), writer, next_id: 1, line: vec![] })
     }
 
     /// Connect and announce this client (`rcp/hello`). `user_token` selects the user role.
@@ -91,21 +92,51 @@ impl Client {
             .map_err(|e| ClientError::Protocol(e.to_string()))?;
         req.push(b'\n');
         self.writer.write_all(&req)?;
-        self.line.clear();
-        let n = self.reader.read_line(&mut self.line)?;
-        if n == 0 {
-            return Err(ClientError::Io(std::io::Error::new(
-                std::io::ErrorKind::UnexpectedEof,
-                "runtime closed the connection before replying",
-            )));
-        }
-        let v: Value = serde_json::from_str(&self.line).map_err(|e| ClientError::Protocol(e.to_string()))?;
-        if v.get("id").and_then(Value::as_u64) != Some(id) {
-            return Err(ClientError::Protocol(format!("response id mismatch: {v}")));
-        }
+        let v = loop {
+            let n = self.reader.read_until(b'\n', &mut self.line)?;
+            if n == 0 {
+                return Err(ClientError::Io(std::io::Error::new(
+                    std::io::ErrorKind::UnexpectedEof,
+                    "runtime closed the connection before replying",
+                )));
+            }
+            let line = std::mem::take(&mut self.line);
+            let v: Value = serde_json::from_slice(&line).map_err(|e| ClientError::Protocol(e.to_string()))?;
+            match v.get("id").and_then(Value::as_u64) {
+                Some(got) if got == id => break v,
+                // The late reply to an earlier call that timed out.
+                Some(got) if got < id => continue,
+                _ => return Err(ClientError::Protocol(format!("response id mismatch: {v}"))),
+            }
+        };
         if let Some(e) = v.get("error") {
             return Err(ClientError::Rpc(RpcError::from_json(e)));
         }
         Ok(v.get("result").cloned().unwrap_or(Value::Null))
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn a_late_reply_is_not_taken_for_the_next_one() {
+        let (a, b) = UnixStream::pair().unwrap();
+        a.set_read_timeout(Some(Duration::from_millis(80))).unwrap();
+        let mut c = Client { reader: BufReader::new(a.try_clone().unwrap()), writer: a, next_id: 1, line: vec![] };
+        let server = std::thread::spawn(move || {
+            let mut w = b.try_clone().unwrap();
+            let mut r = BufReader::new(b);
+            let mut l = String::new();
+            r.read_line(&mut l).unwrap();
+            // Half of the first reply, then nothing until the client has given up on it.
+            w.write_all(br#"{"id":1,"result":"ol"#).unwrap();
+            r.read_line(&mut l).unwrap();
+            w.write_all(b"d\"}\n{\"id\":2,\"result\":\"new\"}\n").unwrap();
+        });
+        assert!(matches!(c.call("slow", json!({})), Err(ClientError::Io(_))));
+        assert_eq!(c.call("next", json!({})).unwrap(), "new");
+        server.join().unwrap();
     }
 }
