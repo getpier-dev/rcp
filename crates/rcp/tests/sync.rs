@@ -1,7 +1,7 @@
 // Exercise a real daemon against a stalled loopback listener, never a live account.
 mod common;
 use common::H;
-use rcp_core::sink::{Delivery, MockPier, PierConfig, Sink};
+use rcp_core::sink::{Delivery, MockPier, PierConfig, PierHttp, Sink};
 use rcp_core::store::{Role, Store};
 use rcp_core::time::Clock;
 use serde_json::json;
@@ -170,4 +170,31 @@ fn immediate_checkpoint_bypasses_a_full_backlog_without_losing_retries() {
     let bulk = bridge.call("sync/flush", project.clone()).unwrap();
     assert_eq!(bulk["delivered"], 50);
     assert_eq!(bridge.call("sync/status", project).unwrap()["pending"], 0);
+}
+
+#[test]
+fn every_pier_request_names_this_version() {
+    use std::io::{Read, Write};
+    let (_h, listener, _, _) = stalled();
+    let cfg = PierConfig { url: format!("http://{}", listener.local_addr().unwrap()), key: "fixture".into(), ..Default::default() };
+    let want = format!("x-pier-client: rcp/{}\r\n", env!("CARGO_PKG_VERSION"));
+    let server = std::thread::spawn(move || {
+        // The daemon may be calling too: every request it sees has to carry the header.
+        let mut seen = 0;
+        while seen < 2 {
+            let (mut s, _) = listener.accept().unwrap();
+            let mut buf = vec![0; 8192];
+            let n = s.read(&mut buf).unwrap();
+            let head = String::from_utf8_lossy(&buf[..n]).to_lowercase();
+            assert!(head.contains(&want), "missing in {head}");
+            if head.starts_with("get ") {
+                seen += 1;
+            }
+            let _ = s.write_all(b"HTTP/1.1 200 OK\r\nContent-Length: 2\r\nConnection: close\r\n\r\n{}");
+        }
+    });
+    let pier = PierHttp::new(cfg);
+    pier.whoami().unwrap();
+    pier.pull("demo").unwrap();
+    server.join().unwrap();
 }

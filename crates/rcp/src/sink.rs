@@ -206,6 +206,9 @@ impl PierConfig {
     }
 }
 
+/// Sent with every request, so Pier can tell people when their RCP is out of date.
+const CLIENT: &str = concat!("rcp/", env!("CARGO_PKG_VERSION"));
+
 pub struct PierHttp {
     cfg: PierConfig,
     agent: ureq::Agent,
@@ -331,6 +334,7 @@ impl PierHttp {
             .post(&self.url(&format!("/api/v1/context/{}/checkpoint", enc(&target.project))))
             .set("Authorization", &format!("Bearer {}", self.cfg.key))
             .set("X-Pier-Agent", &format!("{} via rcp", target.client))
+            .set("X-Pier-Client", CLIENT)
             .send_json(body)
             .map_err(Self::err)?
             .into_json()
@@ -350,6 +354,7 @@ impl PierHttp {
             .query("format", "md")
             .set("Authorization", &format!("Bearer {}", self.cfg.key))
             .set("X-Pier-Agent", "rcp")
+            .set("X-Pier-Client", CLIENT)
             .timeout(Duration::from_secs(4))
             .call()
             .map_err(Self::err)?;
@@ -361,6 +366,7 @@ impl PierHttp {
         self.agent
             .get(&self.url("/api/v1/me"))
             .set("Authorization", &format!("Bearer {}", self.cfg.key))
+            .set("X-Pier-Client", CLIENT)
             .call()
             .map_err(Self::err)?
             .into_json()
