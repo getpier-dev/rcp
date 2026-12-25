@@ -210,7 +210,8 @@ rcp project sync on --path .                 # nothing leaves the machine until 
 
 From then on the Stop hook delivers new checkpoints to Pier, and SessionStart pulls
 Pier's latest state for the project, shown to the agent as **from Pier, not
-confirmed by you**. `rcp sync status` shows what's pending, the last error and the
+confirmed by you**. The agent is told to read what changed in the code since the last
+handoff's commit, in case you edited by hand. `rcp sync status` shows what's pending, the last error and the
 last pull. `rcp pier logout` removes the key; queued checkpoints stay local.
 
 ## Usage limits
