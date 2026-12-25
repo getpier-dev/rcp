@@ -1,0 +1,67 @@
+//! `rcp setup` for Cursor and Antigravity, against a throwaway HOME.
+
+use serde_json::{json, Value};
+use std::path::Path;
+use std::process::Command;
+
+fn setup(home: &Path, args: &[&str]) -> (bool, String) {
+    setup_with(Path::new(env!("CARGO_BIN_EXE_rcp")), home, args)
+}
+fn setup_with(rcp: &Path, home: &Path, args: &[&str]) -> (bool, String) {
+    let o = Command::new(rcp).arg("setup").args(args).env("HOME", home).env("RCP_HOME", home.join("rcp")).output().unwrap();
+    (o.status.success(), format!("{}{}", String::from_utf8_lossy(&o.stdout), String::from_utf8_lossy(&o.stderr)))
+}
+fn read(p: &Path) -> Value {
+    serde_json::from_str(&std::fs::read_to_string(p).unwrap()).unwrap()
+}
+
+#[test]
+fn it_works_through_the_link_in_local_bin() {
+    let home = std::env::temp_dir().join(rcp_core::ids::new_id("home"));
+    std::fs::create_dir_all(home.join(".local/bin")).unwrap();
+    // An older setup linked `rcp`, before rcp-cursor existed.
+    let link = home.join(".local/bin/rcp");
+    std::os::unix::fs::symlink(env!("CARGO_BIN_EXE_rcp"), &link).unwrap();
+    let (ok, out) = setup_with(&link, &home, &["cursor"]);
+    assert!(ok, "{out}");
+    let cmd = read(&home.join(".cursor/hooks.json"))["hooks"]["stop"][0]["command"].to_string();
+    let real = std::fs::canonicalize(env!("CARGO_BIN_EXE_rcp-cursor")).unwrap();
+    assert!(cmd.contains(real.to_str().unwrap()), "{cmd}");
+    std::fs::remove_dir_all(home).unwrap();
+}
+
+#[test]
+fn it_adds_only_its_own_hooks_and_takes_them_out_again() {
+    let home = std::env::temp_dir().join(rcp_core::ids::new_id("home"));
+    let (cur, ag) = (home.join(".cursor/hooks.json"), home.join(".gemini/config/hooks.json"));
+    std::fs::create_dir_all(cur.parent().unwrap()).unwrap();
+    std::fs::create_dir_all(ag.parent().unwrap()).unwrap();
+    let cur0 = json!({"version": 1, "hooks": {"stop": [{"command": "./mine.sh"}]}});
+    let ag0 = json!({"lint": {"enabled": false, "PostToolUse": [{"matcher": "write_file", "hooks": [{"command": "./lint.sh"}]}]}});
+    std::fs::write(&cur, cur0.to_string()).unwrap();
+    std::fs::write(&ag, ag0.to_string()).unwrap();
+    for _ in 0..2 {
+        let (ok, out) = setup(&home, &["cursor", "antigravity"]);
+        assert!(ok, "{out}");
+    }
+    let c = read(&cur);
+    assert_eq!(c["hooks"]["stop"].as_array().unwrap().len(), 2);
+    assert_eq!(c["hooks"]["stop"][0], cur0["hooks"]["stop"][0]);
+    assert_eq!(c["hooks"]["stop"][1]["loop_limit"], Value::Null);
+    assert!(c["hooks"]["sessionStart"][0]["command"].as_str().unwrap().contains("rcp-cursor' hook"));
+    let a = read(&ag);
+    assert_eq!(a["lint"], ag0["lint"]);
+    assert!(a["rcp"]["PreInvocation"][0]["command"].as_str().unwrap().contains("rcp-antigravity' hook"));
+    assert_eq!(read(&cur.with_extension("json.rcp-backup")), cur0);
+    assert!(setup(&home, &["remove", "cursor", "antigravity"]).0);
+    assert_eq!(read(&cur), cur0);
+    assert_eq!(read(&ag), ag0);
+
+    // A group of the user's with our name is not ours to replace.
+    let theirs = json!({"rcp": {"Stop": [{"command": "./theirs.sh"}]}});
+    std::fs::write(&ag, theirs.to_string()).unwrap();
+    assert!(!setup(&home, &["antigravity"]).0);
+    assert!(setup(&home, &["remove", "antigravity"]).0);
+    assert_eq!(read(&ag), theirs);
+    std::fs::remove_dir_all(home).unwrap();
+}

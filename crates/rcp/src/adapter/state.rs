@@ -1,0 +1,115 @@
+//! What an adapter must remember between two hook processes of one conversation, for apps whose
+//! hooks don't say it themselves (Cursor, Antigravity): what still has to be shown to the model,
+//! and how far their log was read. It holds no prompt text and no memory, only positions.
+//!
+//! The file stays locked while a hook runs, so hooks of one conversation that run at the same
+//! time (Cursor's parallel tool calls) deliver a packet once.
+
+use super::profile;
+use crate::client::default_home;
+use serde::{Deserialize, Serialize};
+use std::fs::{File, OpenOptions};
+use std::io::{Read, Seek, SeekFrom, Write};
+use std::os::fd::AsRawFd;
+use std::os::unix::fs::OpenOptionsExt;
+use std::path::Path;
+use std::time::{Duration, SystemTime};
+
+/// A packet the model should get as soon as the app lets a hook add context.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, PartialOrd, Ord, Serialize, Deserialize)]
+#[serde(rename_all = "lowercase")]
+pub enum Pending {
+    /// Only if the rules changed since the last packet.
+    Turn,
+    /// The session's first packet: it started before RCP could reach it.
+    Resume,
+    Compact,
+    /// The user asked for a handoff: commitments are due. A full packet, so it covers the rest.
+    Handoff,
+}
+
+#[derive(Debug, Default, Serialize, Deserialize)]
+#[serde(default)]
+pub struct Data {
+    /// The model has had a full packet in this conversation.
+    pub greeted: bool,
+    pub pending: Option<Pending>,
+    /// The last Stop asked for a checkpoint, so the next one must not.
+    pub nudged: bool,
+    /// The model was told the runtime is unreachable.
+    pub warned: bool,
+    /// When the runtime last failed to answer (Unix ms).
+    pub down_at: i64,
+    /// Bytes of the app's log already read.
+    pub offset: u64,
+    /// Hash of the last prompt seen.
+    pub prompt: Option<u64>,
+}
+
+impl Data {
+    /// Queue a packet; a fuller one that is already waiting stays.
+    pub fn queue(&mut self, p: Pending) {
+        self.pending = self.pending.max(Some(p));
+    }
+}
+
+pub struct State {
+    file: Option<File>,
+    pub d: Data,
+}
+
+const KEEP: Duration = Duration::from_secs(60 * 24 * 3600);
+
+impl State {
+    /// Open and lock the state of one conversation. Without a usable file it still works for
+    /// this one process.
+    pub fn open(conversation: &str) -> State {
+        let safe: String = conversation.chars().filter(|c| c.is_ascii_alphanumeric() || matches!(c, '-' | '_')).take(128).collect();
+        let dir = default_home().join("hooks").join(profile().client);
+        let path = dir.join(format!("{safe}.json"));
+        let _ = std::fs::create_dir_all(&dir);
+        if !path.exists() {
+            prune(&dir);
+        }
+        let Ok(mut file) = OpenOptions::new().read(true).write(true).create(true).truncate(false).mode(0o600).open(&path) else {
+            return State { file: None, d: Data::default() };
+        };
+        unsafe { libc::flock(file.as_raw_fd(), libc::LOCK_EX) };
+        let mut text = String::new();
+        let _ = file.read_to_string(&mut text);
+        State { file: Some(file), d: serde_json::from_str(&text).unwrap_or_default() }
+    }
+
+    /// Returns false when it could not be saved.
+    pub fn save(&mut self) -> bool {
+        let Some(f) = self.file.as_mut() else { return false };
+        let text = serde_json::to_string(&self.d).unwrap_or_default();
+        f.seek(SeekFrom::Start(0)).and_then(|_| f.write_all(text.as_bytes())).and_then(|_| f.set_len(text.len() as u64)).is_ok()
+    }
+}
+
+/// Forget conversations nobody touched for a while. One that comes back gets a full packet again.
+fn prune(dir: &Path) {
+    let now = SystemTime::now();
+    for e in std::fs::read_dir(dir).into_iter().flatten().flatten() {
+        let old = e.metadata().and_then(|m| m.modified()).ok().and_then(|t| now.duration_since(t).ok()).is_some_and(|a| a > KEEP);
+        if old {
+            let _ = std::fs::remove_file(e.path());
+        }
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn a_fuller_packet_is_never_replaced_by_a_smaller_one() {
+        let mut d = Data::default();
+        d.queue(Pending::Compact);
+        d.queue(Pending::Turn);
+        assert_eq!(d.pending, Some(Pending::Compact));
+        d.queue(Pending::Handoff);
+        assert_eq!(d.pending, Some(Pending::Handoff));
+    }
+}
