@@ -60,6 +60,10 @@ impl Args {
             match a.as_str() {
                 "--json" => json = true,
                 "--all" => all = true,
+                "--version" => {
+                    println!("rcp {}", env!("CARGO_PKG_VERSION"));
+                    std::process::exit(0)
+                }
                 "-h" | "--help" => {
                     println!("{USAGE}");
                     std::process::exit(0)

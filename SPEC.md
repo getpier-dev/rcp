@@ -105,7 +105,7 @@ Errors use JSON-RPC codes; `error.data.kind` names the RCP error:
 
 → {"jsonrpc":"2.0","id":2,"method":"rcp/discover"}
 ← {"jsonrpc":"2.0","id":2,"result":{"protocol":"rcp","version":"0.1","supported_versions":["0.1"],
-    "runtime":{"name":"rcpd","version":"0.1.0"},
+    "runtime":{"name":"rcpd","version":"0.2.0"},
     "capabilities":{"events":["session.start","session.resume","session.compact","session.clear","subagent.start","turn","handoff","session.end"],
       "memory_kinds":["instruction","commitment"],"audiences":["all","main","delegated","session"],
       "time_gate":true,"delta_recall":true,"handoff_refs":true,"roles":["bridge","user"],
