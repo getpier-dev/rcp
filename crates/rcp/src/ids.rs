@@ -2,9 +2,19 @@
 
 pub fn random_bytes(buf: &mut [u8]) {
     for chunk in buf.chunks_mut(256) {
-        // SAFETY: getentropy writes at most 256 bytes into a valid buffer.
-        let rc = unsafe { libc::getentropy(chunk.as_mut_ptr() as *mut libc::c_void, chunk.len()) };
-        assert_eq!(rc, 0, "getentropy failed");
+        let p = chunk.as_mut_ptr() as *mut libc::c_void;
+        // SAFETY: both write at most 256 bytes into a valid buffer.
+        // The libc crate has no getentropy for musl, which the Linux releases use.
+        #[cfg(target_os = "linux")]
+        let ok = loop {
+            let n = unsafe { libc::getrandom(p, chunk.len(), 0) };
+            if n >= 0 || std::io::Error::last_os_error().kind() != std::io::ErrorKind::Interrupted {
+                break n == chunk.len() as libc::ssize_t;
+            }
+        };
+        #[cfg(not(target_os = "linux"))]
+        let ok = unsafe { libc::getentropy(p, chunk.len()) } == 0;
+        assert!(ok, "no random bytes from the system");
     }
 }
 

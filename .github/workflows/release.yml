@@ -47,6 +47,7 @@ jobs:
     if: needs.version.outputs.publish == 'true' || github.event_name != 'push'
     runs-on: ${{ matrix.os }}
     strategy:
+      fail-fast: false
       matrix:
         include:
           - { target: aarch64-apple-darwin, os: macos-latest }
