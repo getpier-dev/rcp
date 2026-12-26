@@ -1,0 +1,115 @@
+name: Release
+
+# Builds RCP for each platform. On main, a version in Cargo.toml that has no release yet gets one.
+# To release: raise the version, merge, done.
+
+on:
+  push:
+    branches: [main]
+  pull_request:
+    paths: [.github/workflows/release.yml, scripts/install.sh, Cargo.toml, Cargo.lock]
+  workflow_dispatch:
+
+permissions:
+  contents: read
+
+concurrency:
+  group: release-${{ github.ref }}
+
+env:
+  CARGO_TERM_COLOR: always
+
+jobs:
+  version:
+    runs-on: ubuntu-latest
+    outputs:
+      version: ${{ steps.v.outputs.version }}
+      publish: ${{ steps.v.outputs.publish }}
+    steps:
+      - uses: actions/checkout@v4
+      - id: v
+        env:
+          GH_TOKEN: ${{ github.token }}
+        run: |
+          version=$(sed -n 's/^version = "\(.*\)"$/\1/p' Cargo.toml | head -1)
+          [ -n "$version" ]
+          publish=false
+          if [ "$GITHUB_REF" = refs/heads/main ]; then
+            released=$(gh api --paginate "repos/$GITHUB_REPOSITORY/releases" --jq '.[] | select(.draft | not) | .tag_name')
+            printf '%s\n' "$released" | grep -qxF "v$version" || publish=true
+          fi
+          echo "version=$version" >> "$GITHUB_OUTPUT"
+          echo "publish=$publish" >> "$GITHUB_OUTPUT"
+
+  build:
+    name: ${{ matrix.target }}
+    needs: version
+    if: needs.version.outputs.publish == 'true' || github.event_name != 'push'
+    runs-on: ${{ matrix.os }}
+    strategy:
+      matrix:
+        include:
+          - { target: aarch64-apple-darwin, os: macos-latest }
+          - { target: x86_64-apple-darwin, os: macos-latest }
+          # Static, so one file runs on any distribution.
+          - { target: x86_64-unknown-linux-musl, os: ubuntu-latest }
+          - { target: aarch64-unknown-linux-musl, os: ubuntu-24.04-arm }
+    env:
+      TARGET: ${{ matrix.target }}
+      MACOSX_DEPLOYMENT_TARGET: "11.0"
+    steps:
+      - uses: actions/checkout@v4
+      - name: Add the target
+        run: rustup update stable --no-self-update && rustup default stable && rustup target add "$TARGET"
+      - if: runner.os == 'Linux'
+        run: sudo apt-get update && sudo apt-get install -y musl-tools
+      - name: Test
+        if: matrix.target != 'x86_64-apple-darwin'
+        run: cargo test --workspace --locked --target "$TARGET"
+      - name: Build
+        run: cargo build --release --workspace --locked --target "$TARGET"
+      - name: Pack
+        run: |
+          mkdir -p dist/pack
+          for b in rcp rcpd rcp-claude rcp-codex rcp-cursor rcp-antigravity rcp-probe; do
+            cp "target/$TARGET/release/$b" dist/pack/
+          done
+          tar -czf "dist/rcp-$TARGET.tar.gz" -C dist/pack rcp rcpd rcp-claude rcp-codex rcp-cursor rcp-antigravity rcp-probe
+      - name: Install from the package
+        if: matrix.target != 'x86_64-apple-darwin'
+        run: |
+          mkdir -p site/latest/download
+          cp "dist/rcp-$TARGET.tar.gz" site/latest/download/
+          (cd site/latest/download && shasum -a 256 *.tar.gz > SHA256SUMS)
+          RCP_RELEASES="file://$PWD/site" RCP_INSTALL_DIR="$RUNNER_TEMP/rcp" RCP_NO_SETUP=1 sh scripts/install.sh
+          "$RUNNER_TEMP/rcp/rcp" --version | grep -F "${{ needs.version.outputs.version }}"
+      - uses: actions/upload-artifact@v4
+        with:
+          name: rcp-${{ matrix.target }}
+          path: dist/*.tar.gz
+          if-no-files-found: error
+
+  publish:
+    needs: [version, build]
+    if: needs.version.outputs.publish == 'true'
+    runs-on: ubuntu-latest
+    # The only job that can write, and it runs none of the build's code.
+    permissions:
+      contents: write
+    steps:
+      - uses: actions/checkout@v4
+      - uses: actions/download-artifact@v4
+        with:
+          path: dist
+          merge-multiple: true
+      - name: Publish
+        env:
+          GH_TOKEN: ${{ github.token }}
+          TAG: v${{ needs.version.outputs.version }}
+        run: |
+          cp scripts/install.sh dist/
+          cd dist
+          [ "$(ls *.tar.gz | wc -l)" -eq 4 ]
+          sha256sum *.tar.gz install.sh > SHA256SUMS
+          # gh uploads to a draft first, so nobody downloads a half-finished release.
+          gh release create "$TAG" --repo "$GITHUB_REPOSITORY" --target "$GITHUB_SHA" --title "RCP ${TAG#v}" --generate-notes ./*

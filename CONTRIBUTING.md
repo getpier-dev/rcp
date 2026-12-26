@@ -67,6 +67,12 @@ required for most PRs.
 * Run `cargo test --workspace` and `cargo clippy --workspace --all-targets`.
 * Use the PR template to say how you tested and what you did not test.
 
+## Releasing
+
+Raise `version` in `Cargo.toml`, run `cargo update --workspace` and merge. The
+[release workflow](.github/workflows/release.yml) builds each platform on GitHub and publishes
+`v<version>` when that version has no release yet.
+
 ## Reporting issues
 
 Use the issue templates. For security problems, follow [SECURITY.md](SECURITY.md). Everyone taking part is expected to follow the [Code of Conduct](CODE_OF_CONDUCT.md).

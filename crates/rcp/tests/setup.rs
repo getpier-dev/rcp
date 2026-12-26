@@ -65,3 +65,19 @@ fn it_adds_only_its_own_hooks_and_takes_them_out_again() {
     assert_eq!(read(&ag), theirs);
     std::fs::remove_dir_all(home).unwrap();
 }
+
+#[test]
+fn an_option_on_antigravitys_stop_hook_survives_setup() {
+    let home = std::env::temp_dir().join(rcp_core::ids::new_id("home"));
+    let ag = home.join(".gemini/config/hooks.json");
+    assert!(setup(&home, &["antigravity"]).0);
+    let text = std::fs::read_to_string(&ag).unwrap();
+    let mut v = read(&ag);
+    let stop = v["rcp"]["Stop"].to_string();
+    v["rcp"]["Stop"] = serde_json::from_str(&stop.replacen("\"RCP_HOME=", "\"RCP_ANTIGRAVITY_NUDGE_TURNS=1 RCP_HOME=", 1)).unwrap();
+    assert_ne!(v["rcp"]["Stop"].to_string(), stop, "{text}");
+    std::fs::write(&ag, v.to_string()).unwrap();
+    assert!(setup(&home, &["antigravity"]).0);
+    assert_eq!(read(&ag), v);
+    std::fs::remove_dir_all(home).unwrap();
+}

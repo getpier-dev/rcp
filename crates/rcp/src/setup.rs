@@ -71,6 +71,58 @@ fn drop_ours(groups: &mut Vec<Value>, marker: &str) -> usize {
     n
 }
 
+/// The options someone put in front of one of RCP's hook commands, like `RCP_CLAUDE_NUDGE_TURNS=1`.
+fn options(command: &str) -> Vec<&str> {
+    command
+        .split(' ')
+        .map_while(|w| w.split_once('=').filter(|(k, _)| k.starts_with("RCP_")).map(|(k, _)| (k, w)))
+        .filter(|(k, w)| *k != "RCP_HOME" && !w.contains(['\'', '"', '\\']))
+        .map(|(_, w)| w)
+        .collect()
+}
+
+fn commands<'a>(v: &'a mut Value, marker: &str, out: &mut Vec<&'a mut String>) {
+    match v {
+        Value::Array(a) => a.iter_mut().for_each(|x| commands(x, marker, out)),
+        Value::Object(o) => {
+            for (k, x) in o {
+                if k == "command" && x.as_str().is_some_and(|s| s.contains(marker)) {
+                    if let Value::String(s) = x {
+                        out.push(s);
+                    }
+                } else {
+                    commands(x, marker, out);
+                }
+            }
+        }
+        _ => {}
+    }
+}
+
+/// Setup writes RCP's commands afresh; carry over the options people added to the old ones,
+/// event by event.
+fn keep_options(old: &Value, add: &mut Value, marker: &str) {
+    for (ev, groups) in add.as_object_mut().into_iter().flatten() {
+        let Some(mut before) = old.get(ev).cloned() else { continue };
+        let mut was = vec![];
+        commands(&mut before, marker, &mut was);
+        let mut now = vec![];
+        commands(groups, marker, &mut now);
+        for cmd in now {
+            let mut keep: Vec<&str> = vec![];
+            for o in was.iter().flat_map(|c| options(c)) {
+                let name = &o[..=o.find('=').unwrap()];
+                if !cmd.contains(name) && !keep.iter().any(|k| k.starts_with(name)) {
+                    keep.push(o);
+                }
+            }
+            if !keep.is_empty() {
+                *cmd = format!("{} {cmd}", keep.join(" "));
+            }
+        }
+    }
+}
+
 /// Add RCP's hook groups, replacing any older RCP entries, keeping everyone else's.
 pub fn merge_hooks(target: &mut Value, add: &Value, marker: &str) {
     if !target.is_object() {
@@ -80,6 +132,8 @@ pub fn merge_hooks(target: &mut Value, add: &Value, marker: &str) {
     if !hooks.is_object() {
         *hooks = json!({});
     }
+    let mut add = add.clone();
+    keep_options(hooks, &mut add, marker);
     let hooks = hooks.as_object_mut().unwrap();
     for (ev, groups) in add.as_object().into_iter().flatten() {
         let list = hooks.entry(ev.clone()).or_insert_with(|| json!([]));
@@ -261,7 +315,11 @@ pub fn antigravity(remove: bool) -> Result<String, String> {
     if o.contains_key(GROUP) && !mine {
         return Err(format!("{} already has a hook group named {GROUP} that isn't RCP's; rename it and run setup again", path.display()));
     }
-    o.insert(GROUP.into(), adapter_json("rcp-antigravity")?[GROUP].clone());
+    let mut group = adapter_json("rcp-antigravity")?[GROUP].clone();
+    if let Some(old) = o.get(GROUP) {
+        keep_options(old, &mut group, "rcp-antigravity");
+    }
+    o.insert(GROUP.into(), group);
     write_json(&path, &v)?;
     Ok(format!(
         "Antigravity: hooks added to {}. Its sandbox asks you before the model can save a checkpoint; \
@@ -335,7 +393,15 @@ pub fn service(rcp_home: &Path, remove: bool) -> Result<String, String> {
         std::fs::create_dir_all(path.parent().unwrap()).map_err(|e| e.to_string())?;
         std::fs::create_dir_all(rcp_home).map_err(|e| e.to_string())?;
         std::fs::write(&path, plist(&rcpd, rcp_home)).map_err(|e| e.to_string())?;
-        if !run("launchctl", &["bootstrap", &domain, &path.to_string_lossy()]) {
+        // An rcpd that was running takes a moment to stop, and launchd refuses a second one until then.
+        let start = || Command::new("launchctl").args(["bootstrap", &domain, &path.to_string_lossy()]).output().is_ok_and(|o| o.status.success());
+        let started = (0..40).any(|i| {
+            if i > 0 {
+                std::thread::sleep(std::time::Duration::from_millis(250));
+            }
+            start()
+        });
+        if !started {
             return Err(format!("launchctl couldn't start {}; try `launchctl bootstrap {domain} {}`", LABEL, path.display()));
         }
         wait_ready(rcp_home);
@@ -349,7 +415,11 @@ pub fn service(rcp_home: &Path, remove: bool) -> Result<String, String> {
         }
         std::fs::create_dir_all(path.parent().unwrap()).map_err(|e| e.to_string())?;
         std::fs::write(&path, unit(&rcpd, rcp_home)).map_err(|e| e.to_string())?;
-        if !(run("systemctl", &["--user", "daemon-reload"]) && run("systemctl", &["--user", "enable", "--now", "rcpd.service"])) {
+        // `restart`, since one from before an update may be running; it also starts a stopped one.
+        if !(run("systemctl", &["--user", "daemon-reload"])
+            && run("systemctl", &["--user", "enable", "rcpd.service"])
+            && run("systemctl", &["--user", "restart", "rcpd.service"]))
+        {
             return Err(format!("systemd didn't start it; the unit is at {}. Without systemd, run rcpd yourself.", path.display()));
         }
         wait_ready(rcp_home);
@@ -359,8 +429,15 @@ pub fn service(rcp_home: &Path, remove: bool) -> Result<String, String> {
 
 pub const BINS: [&str; 7] = ["rcp", "rcpd", "rcp-claude", "rcp-codex", "rcp-cursor", "rcp-antigravity", "rcp-probe"];
 
-/// Link the binaries into ~/.local/bin, so `rcp` works in any terminal. Links that point
-/// somewhere other than these binaries are left alone.
+/// Did an RCP installed elsewhere make this link? Its binaries sit together, so rcpd is next to
+/// what the link points at. A link into a source build that's gone counts too.
+fn older_link(target: &Path, bin: &str) -> bool {
+    let Some(dir) = target.parent() else { return false };
+    target.ends_with(bin) && (dir.join("rcpd").exists() || (!target.exists() && dir.ends_with("target/release")))
+}
+
+/// Link the binaries into ~/.local/bin, so `rcp` works in any terminal. Links from an RCP
+/// installed elsewhere move to this one; anything else in the way is left alone.
 pub fn link_bins(remove: bool) -> Result<String, String> {
     let dir = home().join(".local/bin");
     let src = bin_dir();
@@ -379,7 +456,9 @@ pub fn link_bins(remove: bool) -> Result<String, String> {
         if !from.exists() || mine {
             continue;
         }
-        if to.symlink_metadata().is_ok() {
+        if std::fs::read_link(&to).is_ok_and(|t| older_link(&dir.join(t), b)) {
+            std::fs::remove_file(&to).map_err(|e| e.to_string())?;
+        } else if to.symlink_metadata().is_ok() {
             return Err(format!("{} already exists and isn't RCP's; remove it or put {} on your PATH", to.display(), src.display()));
         }
         std::fs::create_dir_all(&dir).map_err(|e| e.to_string())?;
@@ -415,6 +494,42 @@ mod tests {
         assert_eq!(s["hooks"]["Stop"].as_array().unwrap().len(), 1);
         assert!(s["hooks"].get("SessionStart").is_none());
         assert!(s["env"].get("RCP_HOME").is_none());
+    }
+
+    #[test]
+    fn options_added_to_a_hook_survive_setup() {
+        let stop = |c: &str| json!({"Stop": [{"hooks": [{"command": c}]}], "SessionStart": [{"hooks": [{"command": "RCP_HOME='/h' '/new/rcp-claude' hook"}]}]});
+        let new = "RCP_HOME='/h' '/new/rcp-claude' hook";
+        for (old, want) in [
+            ("RCP_CLAUDE_NUDGE_TURNS=1 RCP_HOME='/h' '/old/rcp-claude' hook", format!("RCP_CLAUDE_NUDGE_TURNS=1 {new}")),
+            ("RCP_CLAUDE_NUDGE_TURNS=1 RCP_CLAUDE_LIMIT_WARN=70 RCP_HOME='/a b' '/old/rcp-claude' hook", format!("RCP_CLAUDE_NUDGE_TURNS=1 RCP_CLAUDE_LIMIT_WARN=70 {new}")),
+            ("RCP_HOME='/other' '/old/rcp-claude' hook", new.to_string()),
+            ("OTHER=1 '/old/rcp-claude' hook", new.to_string()),
+        ] {
+            let mut s = json!({"hooks": stop(old)});
+            merge_hooks(&mut s, &stop(new), "rcp-claude");
+            merge_hooks(&mut s, &stop(new), "rcp-claude");
+            assert_eq!(s["hooks"]["Stop"], json!([{"hooks": [{"command": want}]}]), "{old}");
+            assert_eq!(s["hooks"]["SessionStart"][0]["hooks"][0]["command"], new, "only the event it was on");
+        }
+        // Someone else's hook on the same event has nothing to hand over.
+        let mut s = json!({"hooks": {"Stop": [{"hooks": [{"command": "RCP_CLAUDE_NUDGE_TURNS=9 ./mine"}]}]}});
+        merge_hooks(&mut s, &stop(new), "rcp-claude");
+        assert_eq!(s["hooks"]["Stop"][1]["hooks"][0]["command"], new);
+    }
+
+    #[test]
+    fn links_from_another_rcp_are_recognised() {
+        let d = scratch();
+        std::fs::write(d.join("rcpd"), "").unwrap();
+        std::fs::write(d.join("rcp"), "").unwrap();
+        assert!(older_link(&d.join("rcp"), "rcp"));
+        assert!(older_link(Path::new("/gone/rcp/target/release/rcp"), "rcp"));
+        assert!(!older_link(Path::new("/gone/bin/rcp"), "rcp"));
+        assert!(!older_link(&d.join("rcpd"), "rcp"));
+        std::fs::remove_file(d.join("rcpd")).unwrap();
+        assert!(!older_link(&d.join("rcp"), "rcp"), "some other tool called rcp");
+        std::fs::remove_dir_all(d).unwrap();
     }
 
     fn scratch() -> PathBuf {
