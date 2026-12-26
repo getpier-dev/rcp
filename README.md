@@ -93,29 +93,41 @@ flowchart LR
 
 ## Install
 
-Requires stable Rust and macOS or Linux.
+On macOS or Linux, Intel or ARM:
 
 ```bash
-git clone https://github.com/getpier-dev/rcp && cd rcp
-cargo build --release --workspace
-export PATH=$PWD/target/release:$PATH
+curl -fsSL https://github.com/getpier-dev/rcp/releases/latest/download/install.sh | sh
 ```
 
-This builds `rcpd` (runtime), `rcp` (your CLI), `rcp-claude`, `rcp-codex`,
-`rcp-cursor`, `rcp-antigravity` (adapters) and `rcp-probe` (reference client).
+This downloads the build GitHub made for your computer, checks it against the release's
+checksums, puts it in `~/.local/share/rcp/bin` and runs `rcp setup`. **Run the same command to
+update.** To set up only some apps, name them: `… | sh -s -- claude codex service`. To read the
+script first, open [scripts/install.sh](scripts/install.sh).
 
-To use it every day, run `rcp setup` once:
+You get `rcpd` (runtime), `rcp` (your CLI), `rcp-claude`, `rcp-codex`, `rcp-cursor`,
+`rcp-antigravity` (adapters) and `rcp-probe` (reference client).
 
-```bash
-./target/release/rcp setup        # or: rcp setup claude | codex | cursor | antigravity | service
-```
-
-It links the binaries into `~/.local/bin` and keeps `rcpd` running at login (a LaunchAgent on
+`rcp setup` links the binaries into `~/.local/bin` and keeps `rcpd` running at login (a LaunchAgent on
 macOS, a systemd user service on Linux). It also adds the hooks for each app it finds
 (`~/.claude/settings.json`, `~/.codex/hooks.json`, `~/.cursor/hooks.json`,
 `~/.gemini/config/hooks.json`), keeping your own and saving a `.rcp-backup` copy first. Codex still asks you
 to trust new hooks (`/hooks`). `rcp setup remove` undoes all of it. Then bind each repo:
 `rcp project bind .`
+
+Running setup again keeps options you put in front of RCP's hook commands, like
+`RCP_CLAUDE_NUDGE_TURNS=1`.
+
+### Build from source
+
+Needs stable Rust.
+
+```bash
+git clone https://github.com/getpier-dev/rcp && cd rcp
+cargo build --release --workspace --locked
+./target/release/rcp setup        # or: rcp setup claude | codex | cursor | antigravity | service
+```
+
+The hooks point at this folder, so keep it. The installer above moves them to its own copy.
 
 ## Quick start (isolated, nothing installed)
 

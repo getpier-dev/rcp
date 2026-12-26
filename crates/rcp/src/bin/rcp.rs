@@ -431,7 +431,8 @@ fn setup(a: &Args) {
             eprintln!("  rcp: {e}")
         }
     };
-    if named.is_empty() {
+    // Naming the service moves the links too, or `rcp` would still be the one from before.
+    if named.is_empty() || (!remove && named.contains(&"service")) {
         report(setup::link_bins(remove));
     }
     if want("service") {
