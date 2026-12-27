@@ -296,7 +296,7 @@ dependencies = [
 
 [[package]]
 name = "rcp"
-version = "0.2.1"
+version = "0.2.2"
 dependencies = [
  "libc",
  "rusqlite",
@@ -309,7 +309,7 @@ dependencies = [
 
 [[package]]
 name = "rcp-probe"
-version = "0.2.1"
+version = "0.2.2"
 dependencies = [
  "serde_json",
  "socket2",
