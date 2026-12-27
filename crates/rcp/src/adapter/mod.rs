@@ -112,6 +112,8 @@ impl Profile {
     }
 
     /// How the model should invoke the bridge: the bare name if it is on PATH, else the full path.
+    /// It names a data folder that isn't the standard one, or the command would ask another rcpd.
+    /// Claude Code gets the folder from its settings, and its permission rules start at the name.
     pub fn bridge_cmd(&self) -> String {
         if let Ok(c) = std::env::var("RCP_BRIDGE_CMD") {
             return c;
@@ -120,10 +122,12 @@ impl Profile {
         let on_path = std::env::var_os("PATH").is_some_and(|p| {
             std::env::split_paths(&p).any(|d| exe.as_ref().is_some_and(|e| d.join(sys::exe(self.bin)) == *e))
         });
-        match exe {
+        let cmd = match exe {
             Some(e) if !on_path => program(&e, Shell::Any),
             _ => self.bin.into(),
-        }
+        };
+        let home = default_home();
+        if self.client == CLAUDE.client || home == standard_home() { cmd } else { format!("{cmd} --home {}", program(&home, Shell::Any)) }
     }
 }
 
@@ -243,6 +247,13 @@ pub fn allow_rules() -> Vec<String> {
 /// Entry point for an adapter binary. Returns false if `cmd` is not an adapter command.
 pub fn dispatch(p: &'static Profile, args: &[String]) -> bool {
     let _ = PROFILE.set(p);
+    let args = match args {
+        [flag, home, rest @ ..] if flag == "--home" => {
+            std::env::set_var("RCP_HOME", home);
+            rest
+        }
+        _ => args,
+    };
     let cmd = args.first().map(String::as_str).unwrap_or("");
     if let (true, Some("--home"), Some(h)) = (matches!(cmd, "hook" | "statusline"), args.get(1).map(String::as_str), args.get(2)) {
         std::env::set_var("RCP_HOME", h);

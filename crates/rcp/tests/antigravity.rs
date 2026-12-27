@@ -199,3 +199,26 @@ fn it_works_without_a_log_and_answers_broken_input() {
         assert_eq!(h.hook_json(ANTIGRAVITY, &v), json!({}));
     }
 }
+
+/// The app runs the model's command without the hook's RCP_HOME, so the command has to name it.
+#[test]
+fn the_command_in_the_packet_reaches_the_same_rcpd() {
+    let h = H::new();
+    let ws = h.ws("a repo");
+    h.bind(&ws);
+    let mut chat = Chat::new(&h, &ws, "conv-home");
+    let text = chat.say("hi").unwrap();
+    let from = text.find("running in your shell: `").unwrap() + 24;
+    let line = &text[from..from + text[from..].find(" --decision").unwrap()];
+    let run = |line: &str| {
+        let (sh, flags) = if cfg!(windows) { ("powershell", &["-NoProfile", "-Command"][..]) } else { ("sh", &["-c"][..]) };
+        std::process::Command::new(sh).args(flags).arg(line).current_dir(&ws)
+            .env("HOME", &h.dir).env("USERPROFILE", &h.dir).env_remove("RCP_HOME").env_remove("RCP_SOCKET").output().unwrap()
+    };
+    let o = run(line);
+    assert!(o.status.success(), "{line}: {o:?}");
+    assert!(String::from_utf8_lossy(&o.stdout).contains("saved locally"), "{o:?}");
+    let at = line.find(" --home ").unwrap();
+    let without = format!("{}{}", &line[..at], &line[at + line[at..].find(" checkpoint").unwrap()..]);
+    assert!(!run(&without).status.success(), "without the folder it finds no rcpd: {without}");
+}
