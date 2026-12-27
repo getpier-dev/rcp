@@ -5,7 +5,7 @@
 #
 # Anything after `sh -s --` goes to setup, so `sh -s -- claude service` sets up only those.
 #
-#   RCP_VERSION=0.2.1     install that version instead of the newest
+#   RCP_VERSION=0.2.2     install that version instead of the newest
 #   RCP_INSTALL_DIR=...   put the programs somewhere else (default ~/.local/share/rcp/bin)
 #   RCP_NO_SETUP=1        download only
 set -eu
