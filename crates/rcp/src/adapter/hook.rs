@@ -67,7 +67,8 @@ pub(super) fn prompt_event(prompt: &str) -> &'static str {
 pub fn run() {
     let mut raw = String::new();
     let _ = std::io::stdin().read_to_string(&mut raw);
-    let input: Value = serde_json::from_str(&raw).unwrap_or(Value::Null);
+    // A PowerShell in between can put a byte order mark in front.
+    let input: Value = serde_json::from_str(raw.trim_start_matches('\u{feff}')).unwrap_or(Value::Null);
     match profile().dialect {
         Dialect::Claude => claude(&input),
         Dialect::Cursor => cursor::run(&input),

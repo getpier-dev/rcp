@@ -30,7 +30,8 @@ cargo test --workspace
 
 The tests spawn a real `rcpd` with a fake clock and drive the real adapter
 binaries; they need no network and no API keys. You need a recent stable
-Rust and a Unix-like OS (Linux or macOS).
+Rust on Linux, macOS or Windows. Anything that differs between them goes in
+`crates/rcp/src/sys/` or `crates/rcp/src/setup/`.
 
 Live demos (`demo/claude/run.sh`, `demo/codex/run.sh`) call real model CLIs,
 need you to be signed in, and consume usage. They run in temporary
@@ -45,7 +46,7 @@ required for most PRs.
 | `crates/rcp/src/store.rs` | SQLite implementation of every method |
 | `crates/rcp/src/server.rs` | socket server, roles, peer checks |
 | `crates/rcp/src/adapter/` | lifecycle adapters: shared behaviour in `hook.rs`, one translation file per app that needs it |
-| `crates/rcp/src/bin/` | `rcpd`, `rcp`, `rcp-claude`, `rcp-codex`, `rcp-cursor`, `rcp-antigravity` |
+| `crates/rcp/src/bin/` | `rcpd`, `rcpw` (Windows), `rcp`, `rcp-claude`, `rcp-codex`, `rcp-cursor`, `rcp-antigravity` |
 | `crates/rcp-probe/` | independent client built only from the spec; keep it free of `rcp_core` |
 | `crates/rcp/tests/` | end-to-end behaviour tests |
 

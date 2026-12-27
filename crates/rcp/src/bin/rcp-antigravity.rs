@@ -5,7 +5,7 @@
 //!                    native bridge commands the agent runs in its shell to write back
 //!   rcp-antigravity settings     print the hooks for ~/.gemini/config/hooks.json (prints only; installs nothing)
 
-use rcp_core::adapter::{antigravity, dispatch, exe_and_home, ANTIGRAVITY};
+use rcp_core::adapter::{antigravity, command_line, dispatch, Shell, ANTIGRAVITY};
 
 fn main() {
     let args: Vec<String> = std::env::args().skip(1).collect();
@@ -14,8 +14,7 @@ fn main() {
     }
     match args.first().map(String::as_str) {
         Some("settings") => {
-            let (exe, home) = exe_and_home();
-            println!("{}", serde_json::to_string_pretty(&antigravity::hooks_json(&format!("RCP_HOME='{home}' '{exe}' hook"))).unwrap());
+            println!("{}", serde_json::to_string_pretty(&antigravity::hooks_json(&command_line("hook", Shell::Native))).unwrap());
         }
         Some("--version") => println!("rcp-antigravity {}", env!("CARGO_PKG_VERSION")),
         _ => {

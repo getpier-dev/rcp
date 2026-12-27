@@ -18,6 +18,10 @@ name = "rcp"
 path = "src/bin/rcp.rs"
 
 [[bin]]
+name = "rcpw"
+path = "src/bin/rcpw.rs"
+
+[[bin]]
 name = "rcp-claude"
 path = "src/bin/rcp-claude/main.rs"
 
@@ -37,5 +41,22 @@ path = "src/bin/rcp-antigravity.rs"
 rusqlite = { version = "0.44", features = ["bundled"] }
 serde = { version = "1", features = ["derive"] }
 serde_json = "1"
-libc = "0.2"
 ureq = { version = "2", default-features = false, features = ["tls", "json"] }
+
+[target.'cfg(unix)'.dependencies]
+libc = "0.2"
+
+[target.'cfg(windows)'.dependencies]
+socket2 = { version = "0.6", features = ["all"] }
+windows-sys = { version = "0.61", features = [
+  "Win32_Foundation",
+  "Win32_Security",
+  "Win32_Security_Authorization",
+  "Win32_Security_Cryptography",
+  "Win32_Storage_FileSystem",
+  "Win32_System_Console",
+  "Win32_System_JobObjects",
+  "Win32_System_Registry",
+  "Win32_System_Threading",
+  "Win32_UI_WindowsAndMessaging",
+] }

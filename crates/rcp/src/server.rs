@@ -1,17 +1,15 @@
-//! Foreground runtime: newline-delimited JSON-RPC 2.0 over a private Unix socket.
+//! Foreground runtime: newline-delimited JSON-RPC 2.0 over a private local socket.
 
 use crate::error::{code, RpcError};
 use crate::sink::{MockPier, Sink};
 use crate::store::{Role, Store};
+use crate::sys::{self, Stream};
 use crate::time::Clock;
 use crate::PROTOCOL_VERSION;
 use serde_json::{json, Value};
 use std::collections::HashSet;
 use std::fs::{self, OpenOptions};
 use std::io::{BufRead, BufReader, Write};
-use std::os::fd::AsRawFd;
-use std::os::unix::fs::{OpenOptionsExt, PermissionsExt};
-use std::os::unix::net::{UnixListener, UnixStream};
 use std::path::{Path, PathBuf};
 use std::sync::{Arc, Mutex};
 use std::time::Instant;
@@ -33,33 +31,12 @@ pub fn ensure_user_token(home: &Path) -> std::io::Result<String> {
         Ok(t) => Ok(t.trim().to_string()),
         Err(e) if e.kind() == std::io::ErrorKind::NotFound => {
             let t = crate::ids::new_secret();
-            let mut f = OpenOptions::new().write(true).create_new(true).mode(0o600).open(&p)?;
+            let mut f = sys::private(OpenOptions::new().write(true).create_new(true)).open(&p)?;
             f.write_all(t.as_bytes())?;
             f.sync_all()?;
             Ok(t)
         }
         Err(e) => Err(e),
-    }
-}
-
-fn peer_uid(s: &UnixStream) -> Option<u32> {
-    #[cfg(any(target_os = "macos", target_os = "freebsd", target_os = "openbsd", target_os = "netbsd"))]
-    {
-        let mut uid: libc::uid_t = 0;
-        let mut gid: libc::gid_t = 0;
-        // SAFETY: valid fd and out-pointers.
-        let rc = unsafe { libc::getpeereid(s.as_raw_fd(), &mut uid, &mut gid) };
-        if rc == 0 { Some(uid) } else { None }
-    }
-    #[cfg(target_os = "linux")]
-    {
-        let mut cred: libc::ucred = unsafe { std::mem::zeroed() };
-        let mut len = std::mem::size_of::<libc::ucred>() as libc::socklen_t;
-        // SAFETY: valid fd and correctly sized out-buffer.
-        let rc = unsafe {
-            libc::getsockopt(s.as_raw_fd(), libc::SOL_SOCKET, libc::SO_PEERCRED, &mut cred as *mut _ as *mut libc::c_void, &mut len)
-        };
-        if rc == 0 { Some(cred.uid) } else { None }
     }
 }
 
@@ -76,15 +53,12 @@ struct Shared {
 }
 
 pub fn run(cfg: Config) -> std::io::Result<()> {
-    // SAFETY: umask is process-wide and only tightens permissions.
-    unsafe { libc::umask(0o077) };
-    fs::create_dir_all(&cfg.home)?;
-    fs::set_permissions(&cfg.home, fs::Permissions::from_mode(0o700))?;
+    sys::private_by_default();
+    sys::private_dir(&cfg.home)?;
 
     // Single instance per home.
-    let lock = OpenOptions::new().create(true).truncate(false).write(true).mode(0o600).open(cfg.home.join("rcpd.lock"))?;
-    // SAFETY: valid fd.
-    if unsafe { libc::flock(lock.as_raw_fd(), libc::LOCK_EX | libc::LOCK_NB) } != 0 {
+    let lock = sys::private(OpenOptions::new().create(true).truncate(false).write(true)).open(cfg.home.join("rcpd.lock"))?;
+    if lock.try_lock().is_err() {
         return Err(std::io::Error::other(format!("another rcpd is already running for {}", cfg.home.display())));
     }
 
@@ -99,11 +73,12 @@ pub fn run(cfg: Config) -> std::io::Result<()> {
     let store = Store::open(&cfg.home.join("rcp.db"), cfg.clock.clone(), Some(sink))
         .map_err(|e| std::io::Error::other(e.to_string()))?;
 
-    if cfg.socket.exists() {
-        fs::remove_file(&cfg.socket)?; // we hold the lock, so it is stale
+    // We hold the lock, so a socket that is there is stale.
+    match fs::remove_file(&cfg.socket) {
+        Err(e) if e.kind() != std::io::ErrorKind::NotFound => return Err(e),
+        _ => {}
     }
-    let listener = UnixListener::bind(&cfg.socket)?;
-    fs::set_permissions(&cfg.socket, fs::Permissions::from_mode(0o600))?;
+    let listener = sys::listen(&cfg.socket, &cfg.home)?;
 
     let shared = Arc::new(Shared {
         store: Mutex::new(store),
@@ -119,10 +94,9 @@ pub fn run(cfg: Config) -> std::io::Result<()> {
         cfg.home.join("rcp.db").display(),
         if sink_kind == "absent" { "absent (run `rcp pier login`)" } else { sink_kind }
     );
-    let me = unsafe { libc::geteuid() };
-    for conn in listener.incoming() {
-        let Ok(stream) = conn else { continue };
-        if peer_uid(&stream) != Some(me) {
+    loop {
+        let Ok((stream, _)) = listener.accept() else { continue };
+        if !sys::same_user(&stream) {
             eprintln!("rcpd: rejected connection from another user");
             continue;
         }
@@ -135,11 +109,9 @@ pub fn run(cfg: Config) -> std::io::Result<()> {
             }
         });
     }
-    drop(lock);
-    Ok(())
 }
 
-fn serve(stream: UnixStream, sh: &Shared) -> std::io::Result<()> {
+fn serve(stream: Stream, sh: &Shared) -> std::io::Result<()> {
     let mut writer = stream.try_clone()?;
     let mut reader = BufReader::new(stream);
     let mut role = Role::Bridge;

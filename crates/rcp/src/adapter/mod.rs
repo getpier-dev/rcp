@@ -13,7 +13,8 @@ pub mod hook;
 mod state;
 pub mod usage;
 
-use crate::client::{default_home, socket_path, Client, ClientError};
+use crate::client::{default_home, socket_path, standard_home, Client, ClientError};
+use crate::sys;
 use std::sync::OnceLock;
 use std::time::Duration;
 
@@ -60,8 +61,13 @@ pub const CODEX: Profile = Profile {
     env_prefix: "RCP_CODEX",
     label: "Codex",
     dialect: Dialect::Claude,
-    sandbox_help: "`rcp-codex settings` prints a permission profile that allows it while keeping the internet blocked",
-    sandboxed: false,
+    // The permission profile names a Unix socket, which Codex only supports on macOS and Linux.
+    sandbox_help: if cfg!(windows) {
+        "run the same command again outside the sandbox and let the user approve it"
+    } else {
+        "`rcp-codex settings` prints a permission profile that allows it while keeping the internet blocked"
+    },
+    sandboxed: cfg!(windows),
 };
 
 pub const CURSOR: Profile = Profile {
@@ -108,10 +114,10 @@ impl Profile {
         }
         let exe = std::env::current_exe().ok();
         let on_path = std::env::var_os("PATH").is_some_and(|p| {
-            std::env::split_paths(&p).any(|d| exe.as_ref().is_some_and(|e| d.join(self.bin) == *e))
+            std::env::split_paths(&p).any(|d| exe.as_ref().is_some_and(|e| d.join(sys::exe(self.bin)) == *e))
         });
         match exe {
-            Some(e) if !on_path => e.to_string_lossy().to_string(),
+            Some(e) if !on_path => program(&e, Shell::Any),
             _ => self.bin.into(),
         }
     }
@@ -162,10 +168,67 @@ fn project_dir(c: &mut Client, dirs: &[String]) -> Option<String> {
     Some(if found.len() == 1 { found[0].1 } else { first }.clone())
 }
 
+/// Which shell a command line is for. Only Windows makes a difference between them.
+#[derive(Clone, Copy, PartialEq, Eq)]
+pub enum Shell {
+    /// Git Bash or PowerShell: forward slashes, since Bash drops backslashes.
+    Any,
+    /// PowerShell or cmd: backslashes, since cmd takes a slash for an option.
+    Native,
+}
+
+fn program(p: &std::path::Path, shell: Shell) -> String {
+    #[cfg(windows)]
+    {
+        let p = sys::unquoted(p);
+        let s = p.to_string_lossy();
+        let s = if shell == Shell::Any { s.replace('\\', "/") } else { s.to_string() };
+        if sys::is_unquoted(&p) { s } else { format!("\"{s}\"") }
+    }
+    #[cfg(not(windows))]
+    {
+        let _ = shell;
+        p.to_string_lossy().to_string()
+    }
+}
+
+/// The command line an app runs for `sub` (`hook`, `statusline`). It names the data folder, as
+/// apps don't pass RCP_HOME on. Windows shells share no way to set a variable for one command,
+/// so there it is an option, left out when it is the standard folder.
+pub fn command_line(sub: &str, shell: Shell) -> String {
+    let (exe, home) = exe_and_home();
+    if cfg!(windows) {
+        let cmd = format!("{} {sub}", program(exe.as_ref(), shell));
+        return if default_home() == standard_home() { cmd } else { format!("{cmd} --home {}", program(home.as_ref(), shell)) };
+    }
+    format!("RCP_HOME='{home}' '{exe}' {sub}")
+}
+
+/// Permission rules that let the model run the bridge commands without asking.
+pub fn allow_rules() -> Vec<String> {
+    let exe = exe_and_home().0;
+    let mut out = vec![];
+    for sub in ["checkpoint", "recall", "propose", "complete"] {
+        if cfg!(windows) {
+            // Setup puts the folder on PATH, so the packet can name the program either way.
+            for tool in ["Bash", "PowerShell"] {
+                out.push(format!("{tool}({} {sub}:*)", program(exe.as_ref(), Shell::Any)));
+                out.push(format!("{tool}({} {sub}:*)", profile().bin));
+            }
+        } else {
+            out.push(format!("Bash({exe} {sub}:*)"));
+        }
+    }
+    out
+}
+
 /// Entry point for an adapter binary. Returns false if `cmd` is not an adapter command.
 pub fn dispatch(p: &'static Profile, args: &[String]) -> bool {
     let _ = PROFILE.set(p);
     let cmd = args.first().map(String::as_str).unwrap_or("");
+    if let (true, Some("--home"), Some(h)) = (matches!(cmd, "hook" | "statusline"), args.get(1).map(String::as_str), args.get(2)) {
+        std::env::set_var("RCP_HOME", h);
+    }
     match cmd {
         "hook" => hook::run(),
         "checkpoint" | "recall" | "propose" | "complete" => bridge::run(cmd, &args[1..]),
@@ -193,6 +256,15 @@ pub fn exe_and_home() -> (String, String) {
     (exe, default_home().to_string_lossy().to_string())
 }
 
+/// Run a command line the way Claude Code would: on Windows in Git Bash if that is what called
+/// us, else in PowerShell.
+fn shell_command(line: &str) -> std::process::Command {
+    let powershell = cfg!(windows) && std::env::var_os("MSYSTEM").is_none();
+    let mut c = std::process::Command::new(if powershell { "powershell" } else { "sh" });
+    c.args(if powershell { &["-NoProfile", "-Command"][..] } else { &["-c"] }).arg(line);
+    c
+}
+
 /// `rcp-claude statusline`: cache the status line's `rate_limits` for the hooks (Claude Code
 /// gives hooks no usage figures), then print the user's own status line if
 /// `RCP_STATUSLINE_CMD` is set, else a short usage line. No socket call: it must stay fast.
@@ -206,7 +278,7 @@ pub fn statusline() {
         usage::cache_write(profile().client, sid, u, crate::time::Clock::System.now_ms());
     }
     if let Ok(cmd) = std::env::var("RCP_STATUSLINE_CMD") {
-        if let Ok(mut child) = std::process::Command::new("sh").arg("-c").arg(&cmd).stdin(std::process::Stdio::piped()).spawn() {
+        if let Ok(mut child) = shell_command(&cmd).stdin(std::process::Stdio::piped()).spawn() {
             if let Some(mut si) = child.stdin.take() {
                 let _ = si.write_all(raw.as_bytes());
             }

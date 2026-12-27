@@ -365,7 +365,7 @@ impl Store {
     // ------------------------------------------------------------ projects
 
     fn resolve_path(c: &Connection, path: &str) -> Result<Option<(String, String)>, RpcError> {
-        let canon = std::fs::canonicalize(path).unwrap_or_else(|_| PathBuf::from(path));
+        let canon = crate::sys::canonicalize(path).unwrap_or_else(|_| PathBuf::from(path));
         let mut stmt = c.prepare_cached("SELECT path, project_id FROM bindings")?;
         let rows = stmt.query_map([], |r| Ok((r.get::<_, String>(0)?, r.get::<_, String>(1)?)))?;
         let mut best: Option<(String, String)> = None;
@@ -400,7 +400,7 @@ impl Store {
             project_id: Option<String>,
         }
         let a: P = p(params)?;
-        let canon = std::fs::canonicalize(&a.path)
+        let canon = crate::sys::canonicalize(&a.path)
             .map_err(|e| RpcError::invalid_params(format!("path {:?}: {e}", a.path)))?;
         if !canon.is_dir() {
             return Err(RpcError::invalid_params("path must be a directory"));

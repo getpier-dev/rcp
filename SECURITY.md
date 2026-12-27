@@ -12,7 +12,9 @@ not in a public issue. Include steps to reproduce and the affected version
 RCP is a single-user local runtime. What it does and does not protect:
 
 * Only processes running as your uid can connect: the socket is `0600` in a
-  `0700` directory and the server checks the peer uid.
+  `0700` directory and the server checks the peer uid. On Windows, the access
+  list of `$RCP_HOME`, which the socket inherits, admits only you, SYSTEM and
+  administrators.
 * Authority (binding projects, confirming, revising or revoking memory,
   enabling sync) requires `$RCP_HOME/user.token`. Agent adapters never read it
   and connect with the bridge role, so they can only propose.

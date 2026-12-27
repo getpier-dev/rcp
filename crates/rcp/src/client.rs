@@ -1,10 +1,10 @@
-//! Blocking JSON-RPC client over the runtime's Unix socket.
+//! Blocking JSON-RPC client over the runtime's local socket.
 
 use crate::error::RpcError;
+use crate::sys::{self, Stream};
 use serde_json::{json, Value};
 use std::fmt;
 use std::io::{BufRead, BufReader, Write};
-use std::os::unix::net::UnixStream;
 use std::path::{Path, PathBuf};
 use std::time::Duration;
 
@@ -13,8 +13,12 @@ pub fn default_home() -> PathBuf {
     if let Some(h) = std::env::var_os("RCP_HOME") {
         return PathBuf::from(h);
     }
-    let home = std::env::var_os("HOME").map(PathBuf::from).unwrap_or_else(|| PathBuf::from("."));
-    home.join(".rcp")
+    standard_home()
+}
+
+/// Where RCP keeps its data when `$RCP_HOME` says nothing.
+pub fn standard_home() -> PathBuf {
+    sys::user_home().unwrap_or_else(|| PathBuf::from(".")).join(".rcp")
 }
 
 /// `$RCP_SOCKET`, else `<home>/rcp.sock`.
@@ -57,8 +61,8 @@ impl ClientError {
 }
 
 pub struct Client {
-    reader: BufReader<UnixStream>,
-    writer: UnixStream,
+    reader: BufReader<Stream>,
+    writer: Stream,
     next_id: u64,
     /// The reply being read. After a timeout it keeps what had arrived, so the rest still lines up.
     line: Vec<u8>,
@@ -66,7 +70,7 @@ pub struct Client {
 
 impl Client {
     pub fn connect(socket: &Path, timeout: Duration) -> Result<Self, ClientError> {
-        let s = UnixStream::connect(socket)?;
+        let s = Stream::connect(socket)?;
         s.set_read_timeout(Some(timeout))?;
         s.set_write_timeout(Some(timeout))?;
         let writer = s.try_clone()?;
@@ -122,7 +126,7 @@ mod tests {
 
     #[test]
     fn a_late_reply_is_not_taken_for_the_next_one() {
-        let (a, b) = UnixStream::pair().unwrap();
+        let (a, b) = Stream::pair().unwrap();
         a.set_read_timeout(Some(Duration::from_millis(80))).unwrap();
         let mut c = Client { reader: BufReader::new(a.try_clone().unwrap()), writer: a, next_id: 1, line: vec![] };
         let server = std::thread::spawn(move || {

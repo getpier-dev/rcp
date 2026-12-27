@@ -67,6 +67,9 @@ for that event at or after that time; RCP never wakes a machine or launches a mo
 * Unix domain socket, mode 0600 inside a 0700 directory. Default
   `$RCP_SOCKET`, else `$RCP_HOME/rcp.sock`, else `~/.rcp/rcp.sock`.
 * The runtime accepts only peers with its own uid.
+* On Windows it is a Unix domain socket too (`AF_UNIX`), directly in `$RCP_HOME`; `~` is the
+  user's profile folder. The folder's access list, inherited by the socket, admits only the
+  user, SYSTEM and administrators.
 * Framing: one JSON-RPC 2.0 object per line (UTF-8, `\n`). No batches.
   Notifications (no `id`) get no reply.
 * A successful reply to a write means the record is durable locally.

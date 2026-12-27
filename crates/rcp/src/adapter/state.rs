@@ -7,11 +7,10 @@
 
 use super::profile;
 use crate::client::default_home;
+use crate::sys;
 use serde::{Deserialize, Serialize};
 use std::fs::{File, OpenOptions};
 use std::io::{Read, Seek, SeekFrom, Write};
-use std::os::fd::AsRawFd;
-use std::os::unix::fs::OpenOptionsExt;
 use std::path::Path;
 use std::time::{Duration, SystemTime};
 
@@ -71,10 +70,10 @@ impl State {
         if !path.exists() {
             prune(&dir);
         }
-        let Ok(mut file) = OpenOptions::new().read(true).write(true).create(true).truncate(false).mode(0o600).open(&path) else {
+        let Ok(mut file) = sys::private(OpenOptions::new().read(true).write(true).create(true).truncate(false)).open(&path) else {
             return State { file: None, d: Data::default() };
         };
-        unsafe { libc::flock(file.as_raw_fd(), libc::LOCK_EX) };
+        let _ = file.lock();
         let mut text = String::new();
         let _ = file.read_to_string(&mut text);
         State { file: Some(file), d: serde_json::from_str(&text).unwrap_or_default() }

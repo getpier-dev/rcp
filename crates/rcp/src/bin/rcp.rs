@@ -3,6 +3,7 @@
 
 use rcp_core::client::{default_home, socket_path, Client};
 use rcp_core::render::render_packet;
+use rcp_core::sys::{canonicalize, Hidden};
 use rcp_core::time::{fmt_time, parse_time};
 use serde_json::{json, Value};
 use rcp_core::sink::{safe_url, PierConfig, PierHttp, DEFAULT_PIER_URL};
@@ -120,7 +121,7 @@ fn project_id(c: &mut Client, a: &Args) -> String {
 
 /// `--path .` and other relative paths mean the folder as the shell sees it.
 fn abs(p: &str) -> String {
-    std::fs::canonicalize(p).map(|d| d.to_string_lossy().to_string()).unwrap_or_else(|_| p.to_string())
+    canonicalize(p).map(|d| d.to_string_lossy().to_string()).unwrap_or_else(|_| p.to_string())
 }
 
 fn scope(a: &Args) -> Value {
@@ -348,21 +349,15 @@ fn main() {
 
 /// Read one line from the terminal without echoing it (falls back to plain stdin when piped).
 fn read_secret(prompt: &str) -> String {
-    let fd = 0;
-    // SAFETY: termios is plain data; we only flip ECHO on stdin and restore it.
-    let mut t: libc::termios = unsafe { std::mem::zeroed() };
-    let tty = unsafe { libc::isatty(fd) } == 1 && unsafe { libc::tcgetattr(fd, &mut t) } == 0;
-    if tty {
+    let hidden = Hidden::start();
+    if hidden.is_some() {
         eprint!("{prompt}");
         let _ = std::io::stderr().flush();
-        let mut quiet = t;
-        quiet.c_lflag &= !libc::ECHO;
-        unsafe { libc::tcsetattr(fd, libc::TCSANOW, &quiet) };
     }
     let mut line = String::new();
     let _ = std::io::stdin().lock().read_line(&mut line);
-    if tty {
-        unsafe { libc::tcsetattr(fd, libc::TCSANOW, &t) };
+    if hidden.is_some() {
+        drop(hidden);
         eprintln!();
     }
     line.trim().to_string()

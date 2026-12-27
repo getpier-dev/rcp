@@ -9,13 +9,51 @@
 
 use serde_json::{json, Value};
 use std::io::{BufRead, BufReader, Write};
-use std::os::unix::net::UnixStream;
 use std::path::PathBuf;
 use std::time::Duration;
 
+#[cfg(unix)]
+use std::os::unix::net::UnixStream as Stream;
+
+/// SPEC §2: Windows has Unix sockets too, but std doesn't offer them.
+#[cfg(windows)]
+struct Stream(std::sync::Arc<socket2::Socket>);
+
+#[cfg(windows)]
+impl Stream {
+    fn connect(p: &PathBuf) -> std::io::Result<Stream> {
+        let s = socket2::Socket::new(socket2::Domain::UNIX, socket2::Type::STREAM, None)?;
+        s.connect(&socket2::SockAddr::unix(p)?)?;
+        Ok(Stream(std::sync::Arc::new(s)))
+    }
+    fn set_read_timeout(&self, t: Option<Duration>) -> std::io::Result<()> {
+        self.0.set_read_timeout(t)
+    }
+    fn try_clone(&self) -> std::io::Result<Stream> {
+        Ok(Stream(self.0.clone()))
+    }
+}
+
+#[cfg(windows)]
+impl std::io::Read for Stream {
+    fn read(&mut self, buf: &mut [u8]) -> std::io::Result<usize> {
+        (&*self.0).read(buf)
+    }
+}
+
+#[cfg(windows)]
+impl Write for Stream {
+    fn write(&mut self, buf: &[u8]) -> std::io::Result<usize> {
+        (&*self.0).write(buf)
+    }
+    fn flush(&mut self) -> std::io::Result<()> {
+        Ok(())
+    }
+}
+
 struct Conn {
-    r: BufReader<UnixStream>,
-    w: UnixStream,
+    r: BufReader<Stream>,
+    w: Stream,
     id: u64,
 }
 
@@ -25,10 +63,10 @@ impl Conn {
         let sock = std::env::var_os("RCP_SOCKET").map(PathBuf::from).unwrap_or_else(|| {
             std::env::var_os("RCP_HOME")
                 .map(PathBuf::from)
-                .unwrap_or_else(|| PathBuf::from(std::env::var("HOME").unwrap_or_default()).join(".rcp"))
+                .unwrap_or_else(|| PathBuf::from(std::env::var(if cfg!(windows) { "USERPROFILE" } else { "HOME" }).unwrap_or_default()).join(".rcp"))
                 .join("rcp.sock")
         });
-        let s = UnixStream::connect(&sock).map_err(|e| format!("connect {}: {e}", sock.display()))?;
+        let s = Stream::connect(&sock).map_err(|e| format!("connect {}: {e}", sock.display()))?;
         s.set_read_timeout(Some(Duration::from_secs(5))).ok();
         let w = s.try_clone().map_err(|e| e.to_string())?;
         Ok(Conn { r: BufReader::new(s), w, id: 0 })

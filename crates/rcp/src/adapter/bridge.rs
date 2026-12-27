@@ -75,7 +75,7 @@ pub fn run(cmd: &str, args: &[String]) {
     let (flags, pos) = parse(args);
     let mut c = connect().unwrap_or_else(|e| {
         if let ClientError::Io(io) = &e {
-            if io.raw_os_error() == Some(libc::EPERM) {
+            if crate::sys::sandbox_blocked(io) {
                 die(&format!(
                     "the sandbox blocked the RCP socket {}; NOTHING was saved. Tell the user: their agent sandbox must allow this one socket ({}).",
                     socket_path(&default_home()).display(),

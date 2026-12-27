@@ -8,13 +8,18 @@ fn setup(home: &Path, args: &[&str]) -> (bool, String) {
     setup_with(Path::new(env!("CARGO_BIN_EXE_rcp")), home, args)
 }
 fn setup_with(rcp: &Path, home: &Path, args: &[&str]) -> (bool, String) {
-    let o = Command::new(rcp).arg("setup").args(args).env("HOME", home).env("RCP_HOME", home.join("rcp")).output().unwrap();
+    let o = Command::new(rcp).arg("setup").args(args).env("HOME", home).env("USERPROFILE", home).env("RCP_HOME", home.join("rcp")).output().unwrap();
     (o.status.success(), format!("{}{}", String::from_utf8_lossy(&o.stdout), String::from_utf8_lossy(&o.stderr)))
+}
+/// How a hook command goes on after the folder.
+fn hook(bin: &str) -> String {
+    if cfg!(windows) { format!("{bin}.exe hook --home ") } else { format!("{bin}' hook") }
 }
 fn read(p: &Path) -> Value {
     serde_json::from_str(&std::fs::read_to_string(p).unwrap()).unwrap()
 }
 
+#[cfg(unix)]
 #[test]
 fn it_works_through_the_link_in_local_bin() {
     let home = std::env::temp_dir().join(rcp_core::ids::new_id("home"));
@@ -48,10 +53,10 @@ fn it_adds_only_its_own_hooks_and_takes_them_out_again() {
     assert_eq!(c["hooks"]["stop"].as_array().unwrap().len(), 2);
     assert_eq!(c["hooks"]["stop"][0], cur0["hooks"]["stop"][0]);
     assert_eq!(c["hooks"]["stop"][1]["loop_limit"], Value::Null);
-    assert!(c["hooks"]["sessionStart"][0]["command"].as_str().unwrap().contains("rcp-cursor' hook"));
+    assert!(c["hooks"]["sessionStart"][0]["command"].as_str().unwrap().contains(&hook("rcp-cursor")));
     let a = read(&ag);
     assert_eq!(a["lint"], ag0["lint"]);
-    assert!(a["rcp"]["PreInvocation"][0]["command"].as_str().unwrap().contains("rcp-antigravity' hook"));
+    assert!(a["rcp"]["PreInvocation"][0]["command"].as_str().unwrap().contains(&hook("rcp-antigravity")));
     assert_eq!(read(&cur.with_extension("json.rcp-backup")), cur0);
     assert!(setup(&home, &["remove", "cursor", "antigravity"]).0);
     assert_eq!(read(&cur), cur0);
@@ -66,6 +71,8 @@ fn it_adds_only_its_own_hooks_and_takes_them_out_again() {
     std::fs::remove_dir_all(home).unwrap();
 }
 
+// On Windows the options are environment variables; the command has none.
+#[cfg(unix)]
 #[test]
 fn an_option_on_antigravitys_stop_hook_survives_setup() {
     let home = std::env::temp_dir().join(rcp_core::ids::new_id("home"));
