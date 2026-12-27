@@ -67,6 +67,9 @@ for that event at or after that time; RCP never wakes a machine or launches a mo
 * Unix domain socket, mode 0600 inside a 0700 directory. Default
   `$RCP_SOCKET`, else `$RCP_HOME/rcp.sock`, else `~/.rcp/rcp.sock`.
 * The runtime accepts only peers with its own uid.
+* On Windows it is a Unix domain socket too (`AF_UNIX`), directly in `$RCP_HOME`; `~` is the
+  user's profile folder. The folder's access list, inherited by the socket, admits only the
+  user, SYSTEM and administrators.
 * Framing: one JSON-RPC 2.0 object per line (UTF-8, `\n`). No batches.
   Notifications (no `id`) get no reply.
 * A successful reply to a write means the record is durable locally.
@@ -122,6 +125,9 @@ Errors use JSON-RPC codes; `error.data.kind` names the RCP error:
 → {"method":"projects/setSync","params":{"project_id":"prj_9f…","sink":"pier","enabled":true}}
 ```
 
+Paths are absolute, as the runtime does not share a client's working folder. `projects/bind`
+refuses a relative one and `projects/resolve` finds no project for it.
+
 ### sessions/register, sessions/linkChild, sessions/get, sessions/lookup, handoffs/create
 
 ```json
@@ -168,6 +174,7 @@ session without lineage and adds a `handoff_ref_rejected` note.
 ```
 
 Confirming a draft whose `base_revision` is no longer current returns `conflict`.
+So does revising a commitment that is already completed or cancelled.
 Revoking rejects pending drafts that would revise the memory. Re-sending an exact
 confirm or revoke returns `duplicate: true`.
 
@@ -256,7 +263,8 @@ Lifecycle evidence the adapter observed, kept apart from what agents reported.
 The runtime itself records `packet.presented` (event and memory fingerprint) for
 every recall with `record_presentation`, and `checkpoint.appended` for every new
 checkpoint. Events of kind `turn` are counted: `sessions/get` returns
-`checkpoint_count` and `turns_since_checkpoint`, so an adapter can ask an agent to
+`checkpoint_count`, `turns_since_checkpoint` and `turns_since_nudge` (since the last
+`nudge.checkpoint` event), so an adapter can ask an agent to
 checkpoint at a natural boundary rather than relying on the user to prompt for
 it. `events/list` (`project_id` or `session_id`) returns the evidence in order.
 

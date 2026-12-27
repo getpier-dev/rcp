@@ -25,7 +25,7 @@ main() {
       os=apple-darwin
       ;;
     Linux) os=unknown-linux-musl ;;
-    *) die "RCP runs on macOS and Linux. On Windows, use it inside WSL." ;;
+    *) die "this script is for macOS and Linux. On Windows, run this in PowerShell: irm $releases/latest/download/install.ps1 | iex" ;;
   esac
   case "$arch" in
     arm64 | aarch64) arch=aarch64 ;;

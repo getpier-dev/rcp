@@ -1,22 +1,6 @@
 //! Random identifiers from the OS CSPRNG.
 
-pub fn random_bytes(buf: &mut [u8]) {
-    for chunk in buf.chunks_mut(256) {
-        let p = chunk.as_mut_ptr() as *mut libc::c_void;
-        // SAFETY: both write at most 256 bytes into a valid buffer.
-        // The libc crate has no getentropy for musl, which the Linux releases use.
-        #[cfg(target_os = "linux")]
-        let ok = loop {
-            let n = unsafe { libc::getrandom(p, chunk.len(), 0) };
-            if n >= 0 || std::io::Error::last_os_error().kind() != std::io::ErrorKind::Interrupted {
-                break n == chunk.len() as libc::ssize_t;
-            }
-        };
-        #[cfg(not(target_os = "linux"))]
-        let ok = unsafe { libc::getentropy(p, chunk.len()) } == 0;
-        assert!(ok, "no random bytes from the system");
-    }
-}
+use crate::sys::random_bytes;
 
 pub fn hex(bytes: &[u8]) -> String {
     const H: &[u8; 16] = b"0123456789abcdef";

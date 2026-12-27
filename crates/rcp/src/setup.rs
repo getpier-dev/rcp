@@ -1,20 +1,27 @@
 //! `rcp setup`: wire RCP into Claude Code, Codex, Cursor and Antigravity and keep `rcpd` running, in one step.
 //!
 //! It only adds RCP's own entries and leaves everything else in the files as it was. Each file it
-//! changes is copied to `<file>.rcp-backup` first, and `rcp setup --remove` takes RCP's entries
+//! changes is copied to `<file>.rcp-backup` first, and `rcp setup remove` takes RCP's entries
 //! out again. Codex hooks still have to be trusted in Codex (`/hooks`); setup never trusts them.
 
+use crate::sys;
 use serde_json::{json, Map, Value};
 use std::fs::OpenOptions;
 use std::io::Write;
-use std::os::unix::fs::OpenOptionsExt;
 use std::path::{Path, PathBuf};
 use std::process::Command;
 
-pub const LABEL: &str = "dev.getpier.rcpd";
+#[cfg(unix)]
+mod unix;
+#[cfg(unix)]
+pub use unix::{link_bins, service};
+#[cfg(windows)]
+mod windows;
+#[cfg(windows)]
+pub use windows::{link_bins, service};
 
 fn home() -> PathBuf {
-    std::env::var_os("HOME").map(PathBuf::from).unwrap_or_else(|| PathBuf::from("/"))
+    sys::user_home().unwrap_or_else(|| PathBuf::from("/"))
 }
 
 pub fn claude_settings_path() -> PathBuf {
@@ -26,12 +33,12 @@ pub fn codex_hooks_path() -> PathBuf {
 }
 
 pub fn cursor_hooks_path() -> PathBuf {
-    home().join(".cursor/hooks.json")
+    home().join(".cursor").join("hooks.json")
 }
 
 /// Shared by Antigravity's app, CLI and IDE.
 pub fn antigravity_hooks_path() -> PathBuf {
-    home().join(".gemini/config/hooks.json")
+    home().join(".gemini").join("config").join("hooks.json")
 }
 
 /// Is this app on the machine? Cursor and Antigravity are often installed without a command.
@@ -41,14 +48,15 @@ pub fn installed(part: &str) -> bool {
     match part {
         "cursor" => has("cursor") || any(&[".cursor"]) || app("Cursor.app"),
         "antigravity" => has("agy") || any(&[".gemini/antigravity", ".gemini/antigravity-cli", ".gemini/antigravity-ide"]) || app("Antigravity.app"),
-        p => has(p),
+        // Their Windows installers don't always put them on PATH.
+        p => has(p) || (cfg!(windows) && any(&[&format!(".{p}")])),
     }
 }
 
 /// The binaries live together; setup points hooks at the ones next to this `rcp`, not at the
 /// links to them in ~/.local/bin, where a newly added one would be missing.
 pub fn bin_dir() -> PathBuf {
-    std::env::current_exe().ok().map(|p| p.canonicalize().unwrap_or(p)).and_then(|p| p.parent().map(Path::to_path_buf)).unwrap_or_else(|| PathBuf::from("."))
+    std::env::current_exe().ok().map(|p| sys::canonicalize(&p).unwrap_or(p)).and_then(|p| p.parent().map(Path::to_path_buf)).unwrap_or_else(|| PathBuf::from("."))
 }
 
 fn ours(v: &Value, marker: &str) -> bool {
@@ -206,7 +214,8 @@ pub fn strip_claude(target: &mut Value) -> usize {
 fn read_json(path: &Path) -> Result<Value, String> {
     match std::fs::read_to_string(path) {
         Ok(s) if s.trim().is_empty() => Ok(json!({})),
-        Ok(s) => serde_json::from_str(&s).map_err(|e| format!("{} isn't valid JSON ({e}); fix it and run setup again", path.display())),
+        // Notepad and older PowerShells put a byte order mark in front.
+        Ok(s) => serde_json::from_str(s.trim_start_matches('\u{feff}')).map_err(|e| format!("{} isn't valid JSON ({e}); fix it and run setup again", path.display())),
         Err(e) if e.kind() == std::io::ErrorKind::NotFound => Ok(Value::Object(Map::new())),
         Err(e) => Err(format!("can't read {}: {e}", path.display())),
     }
@@ -218,7 +227,7 @@ fn write_json(path: &Path, v: &Value) -> Result<(), String> {
         return Ok(());
     }
     // A dotfiles setup links this file elsewhere: replace what it points at, not the link.
-    let real = std::fs::canonicalize(path).unwrap_or_else(|_| path.to_path_buf());
+    let real = sys::canonicalize(path).unwrap_or_else(|_| path.to_path_buf());
     if path.exists() {
         std::fs::copy(path, path.with_extension("json.rcp-backup")).map_err(|e| format!("can't back up {}: {e}", path.display()))?;
     } else if let Some(d) = path.parent() {
@@ -227,16 +236,14 @@ fn write_json(path: &Path, v: &Value) -> Result<(), String> {
     // These files can hold keys, so the new one is private until it has the old one's permissions.
     let tmp = real.with_extension("json.rcp-tmp");
     let _ = std::fs::remove_file(&tmp);
-    let mut f = OpenOptions::new().write(true).create_new(true).mode(0o600).open(&tmp).map_err(|e| e.to_string())?;
+    let mut f = sys::private(OpenOptions::new().write(true).create_new(true)).open(&tmp).map_err(|e| e.to_string())?;
     f.write_all((serde_json::to_string_pretty(v).unwrap() + "\n").as_bytes()).map_err(|e| e.to_string())?;
-    if let Ok(m) = std::fs::metadata(&real) {
-        std::fs::set_permissions(&tmp, m.permissions()).map_err(|e| e.to_string())?;
-    }
-    std::fs::rename(&tmp, &real).map_err(|e| e.to_string())
+    drop(f);
+    sys::replace_file(&tmp, &real).map_err(|e| format!("can't write {}: {e}", real.display()))
 }
 
 fn adapter_json(bin: &str) -> Result<Value, String> {
-    let out = Command::new(bin_dir().join(bin)).arg("settings").output().map_err(|e| format!("can't run {bin}: {e}. Build the workspace so it sits next to rcp."))?;
+    let out = Command::new(bin_dir().join(sys::exe(bin))).arg("settings").output().map_err(|e| format!("can't run {bin}: {e}. Build the workspace so it sits next to rcp."))?;
     let text = String::from_utf8_lossy(&out.stdout);
     // rcp-codex prints a comment, the hooks.json, then other forms; take the first JSON object.
     let start = text.find('{').ok_or(format!("{bin} settings printed no JSON"))?;
@@ -245,6 +252,10 @@ fn adapter_json(bin: &str) -> Result<Value, String> {
 }
 
 pub fn has(bin: &str) -> bool {
+    if cfg!(windows) {
+        let dirs = std::env::var_os("PATH").unwrap_or_default();
+        return std::env::split_paths(&dirs).any(|d| ["exe", "cmd", "bat", "ps1"].iter().any(|x| d.join(format!("{bin}.{x}")).is_file()));
+    }
     Command::new("sh").arg("-c").arg(format!("command -v {bin}")).output().is_ok_and(|o| o.status.success())
 }
 
@@ -271,11 +282,12 @@ pub fn codex(remove: bool) -> Result<String, String> {
     }
     merge_hooks(&mut v, &adapter_json("rcp-codex")?["hooks"], "rcp-codex");
     write_json(&path, &v)?;
-    Ok(format!(
-        "Codex: hooks added to {}. Open Codex and trust them with /hooks (Codex asks you; setup never does). \
-         To let the model save checkpoints from inside Codex's sandbox, add the permission profile from `rcp-codex settings` to config.toml.",
-        path.display()
-    ))
+    let sandbox = if cfg!(windows) {
+        "If Codex's sandbox stops the model from saving a checkpoint, it asks you to run the command outside it."
+    } else {
+        "To let the model save checkpoints from inside Codex's sandbox, add the permission profile from `rcp-codex settings` to config.toml."
+    };
+    Ok(format!("Codex: hooks added to {}. Open Codex and trust them with /hooks (Codex asks you; setup never does). {sandbox}", path.display()))
 }
 
 pub fn cursor(remove: bool) -> Result<String, String> {
@@ -294,7 +306,7 @@ pub fn cursor(remove: bool) -> Result<String, String> {
         "Cursor: hooks added to {}. Cursor's sandbox asks you before the model can save a checkpoint; \
          add {} to its command allowlist to stop being asked.",
         path.display(),
-        bin_dir().join("rcp-cursor").display()
+        bin_dir().join(sys::exe("rcp-cursor")).display()
     ))
 }
 
@@ -322,157 +334,43 @@ pub fn antigravity(remove: bool) -> Result<String, String> {
     o.insert(GROUP.into(), group);
     write_json(&path, &v)?;
     Ok(format!(
-        "Antigravity: hooks added to {}. Its sandbox asks you before the model can save a checkpoint; \
-         allow command({}) in its permissions to stop being asked.",
+        "Antigravity: hooks added to {}. It asks you before the model can save a checkpoint{}",
         path.display(),
-        bin_dir().join("rcp-antigravity").display()
+        // On Windows it only matches a whole command, and every checkpoint is a different one.
+        if cfg!(windows) { ".".into() } else {
+            format!("; to stop being asked, add {} as an allowed command under Settings > Permissions.", bin_dir().join("rcp-antigravity").display())
+        }
     ))
 }
 
-fn plist(rcpd: &Path, home: &Path) -> String {
-    let xml = |p: &Path| p.display().to_string().replace('&', "&amp;").replace('<', "&lt;").replace('>', "&gt;");
-    let log = home.join("rcpd.log");
-    format!(
-        r#"<?xml version="1.0" encoding="UTF-8"?>
-<!DOCTYPE plist PUBLIC "-//Apple//DTD PLIST 1.0//EN" "http://www.apple.com/DTDs/PropertyList-1.0.dtd">
-<plist version="1.0">
-<dict>
-  <key>Label</key><string>{LABEL}</string>
-  <key>ProgramArguments</key><array><string>{}</string><string>--home</string><string>{}</string></array>
-  <key>RunAtLoad</key><true/>
-  <key>KeepAlive</key><true/>
-  <key>StandardOutPath</key><string>{}</string>
-  <key>StandardErrorPath</key><string>{}</string>
-</dict>
-</plist>
-"#,
-        xml(rcpd),
-        xml(home),
-        xml(&log),
-        xml(&log)
-    )
-}
-
-fn unit(rcpd: &Path, home: &Path) -> String {
-    // systemd reads % as a specifier and \ and " as quoting.
-    let esc = |p: &Path| p.display().to_string().replace('\\', "\\\\").replace('"', "\\\"").replace('%', "%%");
-    format!(
-        "[Unit]\nDescription=RCP runtime (Remember Context Protocol)\n\n[Service]\nExecStart=\"{}\" --home \"{}\"\nRestart=on-failure\n\n[Install]\nWantedBy=default.target\n",
-        esc(rcpd),
-        esc(home)
-    )
-}
-
 /// The commands printed next need rcpd answering; wait for its socket briefly.
-fn wait_ready(rcp_home: &Path) {
+fn wait_ready(rcp_home: &Path) -> Result<(), String> {
     let sock = crate::client::socket_path(rcp_home);
     for _ in 0..50 {
-        if std::os::unix::net::UnixStream::connect(&sock).is_ok() {
-            return;
+        if sys::Stream::connect(&sock).is_ok() {
+            return Ok(());
         }
         std::thread::sleep(std::time::Duration::from_millis(100));
     }
+    let log = rcp_home.join("rcpd.log").display().to_string();
+    let see = match std::env::consts::OS {
+        "linux" => "`journalctl --user -u rcpd`".to_string(),
+        "macos" => format!("{log}. macOS may be asking you to let it into a folder"),
+        _ => log,
+    };
+    Err(format!("rcpd was started but doesn't answer yet; see {see}"))
 }
 
-fn run(cmd: &str, args: &[&str]) -> bool {
-    Command::new(cmd).args(args).status().is_ok_and(|s| s.success())
-}
+/// How `rcp setup` talks to rcpw, the program that keeps rcpd running on Windows.
+#[cfg(windows)]
+pub const WATCHER_LOCK: &str = "rcpw.lock";
+#[cfg(windows)]
+pub const WATCHER_SOCKET: &str = "rcpw.sock";
+#[cfg(windows)]
+pub const STOP: &str = "stop";
 
-/// Keep `rcpd` running for this user: a LaunchAgent on macOS, a systemd user unit on Linux.
-pub fn service(rcp_home: &Path, remove: bool) -> Result<String, String> {
-    let rcpd = bin_dir().join("rcpd");
-    if cfg!(target_os = "macos") {
-        let path = home().join("Library/LaunchAgents").join(format!("{LABEL}.plist"));
-        let uid = unsafe { libc::getuid() };
-        let domain = format!("gui/{uid}");
-        let _ = Command::new("launchctl").args(["bootout", &format!("{domain}/{LABEL}")]).output();
-        if remove {
-            let _ = std::fs::remove_file(&path);
-            return Ok("rcpd: stopped, and it no longer starts at login".into());
-        }
-        std::fs::create_dir_all(path.parent().unwrap()).map_err(|e| e.to_string())?;
-        std::fs::create_dir_all(rcp_home).map_err(|e| e.to_string())?;
-        std::fs::write(&path, plist(&rcpd, rcp_home)).map_err(|e| e.to_string())?;
-        // An rcpd that was running takes a moment to stop, and launchd refuses a second one until then.
-        let start = || Command::new("launchctl").args(["bootstrap", &domain, &path.to_string_lossy()]).output().is_ok_and(|o| o.status.success());
-        let started = (0..40).any(|i| {
-            if i > 0 {
-                std::thread::sleep(std::time::Duration::from_millis(250));
-            }
-            start()
-        });
-        if !started {
-            return Err(format!("launchctl couldn't start {}; try `launchctl bootstrap {domain} {}`", LABEL, path.display()));
-        }
-        wait_ready(rcp_home);
-        Ok(format!("rcpd: running now and at every login ({})", path.display()))
-    } else {
-        let path = home().join(".config/systemd/user/rcpd.service");
-        if remove {
-            let _ = run("systemctl", &["--user", "disable", "--now", "rcpd.service"]);
-            let _ = std::fs::remove_file(&path);
-            return Ok("rcpd: stopped and disabled".into());
-        }
-        std::fs::create_dir_all(path.parent().unwrap()).map_err(|e| e.to_string())?;
-        std::fs::write(&path, unit(&rcpd, rcp_home)).map_err(|e| e.to_string())?;
-        // `restart`, since one from before an update may be running; it also starts a stopped one.
-        if !(run("systemctl", &["--user", "daemon-reload"])
-            && run("systemctl", &["--user", "enable", "rcpd.service"])
-            && run("systemctl", &["--user", "restart", "rcpd.service"]))
-        {
-            return Err(format!("systemd didn't start it; the unit is at {}. Without systemd, run rcpd yourself.", path.display()));
-        }
-        wait_ready(rcp_home);
-        Ok(format!("rcpd: running now and at every login ({})", path.display()))
-    }
-}
-
+/// The commands people and agents type.
 pub const BINS: [&str; 7] = ["rcp", "rcpd", "rcp-claude", "rcp-codex", "rcp-cursor", "rcp-antigravity", "rcp-probe"];
-
-/// Did an RCP installed elsewhere make this link? Its binaries sit together, so rcpd is next to
-/// what the link points at. A link into a source build that's gone counts too.
-fn older_link(target: &Path, bin: &str) -> bool {
-    let Some(dir) = target.parent() else { return false };
-    target.ends_with(bin) && (dir.join("rcpd").exists() || (!target.exists() && dir.ends_with("target/release")))
-}
-
-/// Link the binaries into ~/.local/bin, so `rcp` works in any terminal. Links from an RCP
-/// installed elsewhere move to this one; anything else in the way is left alone.
-pub fn link_bins(remove: bool) -> Result<String, String> {
-    let dir = home().join(".local/bin");
-    let src = bin_dir();
-    let mut done = vec![];
-    for b in BINS {
-        let to = dir.join(b);
-        let from = src.join(b);
-        let mine = std::fs::read_link(&to).is_ok_and(|t| t == from);
-        if remove {
-            if mine {
-                std::fs::remove_file(&to).map_err(|e| e.to_string())?;
-                done.push(b);
-            }
-            continue;
-        }
-        if !from.exists() || mine {
-            continue;
-        }
-        if std::fs::read_link(&to).is_ok_and(|t| older_link(&dir.join(t), b)) {
-            std::fs::remove_file(&to).map_err(|e| e.to_string())?;
-        } else if to.symlink_metadata().is_ok() {
-            return Err(format!("{} already exists and isn't RCP's; remove it or put {} on your PATH", to.display(), src.display()));
-        }
-        std::fs::create_dir_all(&dir).map_err(|e| e.to_string())?;
-        std::os::unix::fs::symlink(&from, &to).map_err(|e| e.to_string())?;
-        done.push(b);
-    }
-    let on_path = std::env::var("PATH").unwrap_or_default().split(':').any(|p| Path::new(p) == dir);
-    let verb = if remove { "unlinked" } else { "linked" };
-    let mut msg = if done.is_empty() { format!("commands: already in {}", dir.display()) } else { format!("commands: {verb} {} in {}", done.join(", "), dir.display()) };
-    if !remove && !on_path {
-        msg.push_str(". Add it to your PATH: echo 'export PATH=\"$HOME/.local/bin:$PATH\"' >> ~/.zshrc");
-    }
-    Ok(msg)
-}
 
 #[cfg(test)]
 mod tests {
@@ -518,20 +416,6 @@ mod tests {
         assert_eq!(s["hooks"]["Stop"][1]["hooks"][0]["command"], new);
     }
 
-    #[test]
-    fn links_from_another_rcp_are_recognised() {
-        let d = scratch();
-        std::fs::write(d.join("rcpd"), "").unwrap();
-        std::fs::write(d.join("rcp"), "").unwrap();
-        assert!(older_link(&d.join("rcp"), "rcp"));
-        assert!(older_link(Path::new("/gone/rcp/target/release/rcp"), "rcp"));
-        assert!(!older_link(Path::new("/gone/bin/rcp"), "rcp"));
-        assert!(!older_link(&d.join("rcpd"), "rcp"));
-        std::fs::remove_file(d.join("rcpd")).unwrap();
-        assert!(!older_link(&d.join("rcp"), "rcp"), "some other tool called rcp");
-        std::fs::remove_dir_all(d).unwrap();
-    }
-
     fn scratch() -> PathBuf {
         let d = std::env::temp_dir().join(crate::ids::new_id("setup"));
         std::fs::create_dir_all(&d).unwrap();
@@ -548,6 +432,7 @@ mod tests {
         assert_eq!(s["hooks"]["Stop"], json!([{"matcher": "x", "hooks": [{"command": "mine"}]}]));
     }
 
+    #[cfg(unix)]
     #[test]
     fn a_linked_settings_file_stays_linked() {
         let d = scratch();
@@ -560,6 +445,7 @@ mod tests {
         std::fs::remove_dir_all(d).unwrap();
     }
 
+    #[cfg(unix)]
     #[test]
     fn a_private_settings_file_stays_private() {
         use std::os::unix::fs::PermissionsExt;
@@ -584,13 +470,5 @@ mod tests {
         write_json(&d.join("absent.json"), &json!({})).unwrap();
         assert!(!d.join("absent.json").exists());
         std::fs::remove_dir_all(d).unwrap();
-    }
-
-    #[test]
-    fn service_files_escape_the_paths() {
-        let p = plist(Path::new("/A & B/<x>/rcpd"), Path::new("/h"));
-        assert!(p.contains("<string>/A &amp; B/&lt;x&gt;/rcpd</string>"), "{p}");
-        let u = unit(Path::new("/100%/rcpd"), Path::new("/h"));
-        assert!(u.contains("/100%%/rcpd"), "{u}");
     }
 }

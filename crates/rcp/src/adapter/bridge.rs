@@ -71,11 +71,29 @@ fn session(c: &mut Client, flags: &[(String, String)]) -> (String, String) {
     (sid.to_string(), pid)
 }
 
+/// Refuse what a command would otherwise ignore: a flag it doesn't know, or words left over
+/// because the quotes around a value were missing or lost in the shell.
+fn check(cmd: &str, flags: &[(String, String)], pos: &[String]) {
+    let known: &[&str] = match cmd {
+        "recall" => &["session", "event", "budget"],
+        "propose" => &["session", "kind", "on", "not-before", "supersedes", "base-revision"],
+        "complete" => &["session", "memory", "revision", "note"],
+        _ => &["session", "event-id", "json", "goal", "decision", "why", "tried", "why-ruled-out", "verified", "unverified", "next", "none"],
+    };
+    if let Some((f, _)) = flags.iter().find(|(f, _)| !known.contains(&f.as_str())) {
+        die(&format!("unknown flag --{f} for {cmd}; nothing was saved"));
+    }
+    if cmd != "propose" && !pos.is_empty() {
+        die(&format!("{:?} belongs to no flag; put each value in quotes. Nothing was saved", pos.join(" ")));
+    }
+}
+
 pub fn run(cmd: &str, args: &[String]) {
     let (flags, pos) = parse(args);
+    check(cmd, &flags, &pos);
     let mut c = connect().unwrap_or_else(|e| {
         if let ClientError::Io(io) = &e {
-            if io.raw_os_error() == Some(libc::EPERM) {
+            if crate::sys::sandbox_blocked(io) {
                 die(&format!(
                     "the sandbox blocked the RCP socket {}; NOTHING was saved. Tell the user: their agent sandbox must allow this one socket ({}).",
                     socket_path(&default_home()).display(),
@@ -145,7 +163,7 @@ fn checkpoint(c: &mut Client, sid: &str, flags: &[(String, String)]) -> String {
         } else {
             std::fs::read_to_string(src).unwrap_or_else(|e| die(&format!("{src}: {e}")))
         };
-        let v: Value = serde_json::from_str(&txt).unwrap_or_else(|e| die(&format!("--json: {e}")));
+        let v: Value = serde_json::from_str(txt.trim_start_matches('\u{feff}')).unwrap_or_else(|e| die(&format!("--json: {e}")));
         for k in ["goal", "decisions", "tried", "verified", "unverified", "next"] {
             if let Some(x) = v.get(k) {
                 p[k] = x.clone();
@@ -172,9 +190,7 @@ fn checkpoint(c: &mut Client, sid: &str, flags: &[(String, String)]) -> String {
                     p[v.as_str()] = json!([]);
                 }
             }
-            "session" | "event-id" | "json" => {}
-            // Saving without it would lose what the agent meant to record.
-            _ => die(&format!("unknown flag --{k}; nothing was saved")),
+            _ => {}
         }
     }
     // Everything a model reports through the bridge is agent-reported.

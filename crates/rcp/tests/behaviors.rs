@@ -429,6 +429,13 @@ fn packets_explain_rcp_and_stop_nudges_after_turns_without_checkpoint() {
     assert!(n.starts_with("BLOCK:") && n.contains(&sid));
     // Never loops: a stop that is already a continuation is not blocked again.
     assert_eq!(h.hook(json!({"hook_event_name": "Stop", "session_id": "n", "cwd": ws, "stop_hook_active": true})), None);
+    // "Nothing changed" is an answer: it asks again after 3 more turns, not after every one.
+    for i in 4..6 {
+        h.prompt("n", &ws, &format!("turn {i}"));
+        assert_eq!(stop(), None, "turn {i}");
+    }
+    h.prompt("n", &ws, "turn 6");
+    assert!(stop().expect("asked again").contains("6 turns"));
     // A checkpoint resets the count.
     let o = std::process::Command::new(HOOK).args(["checkpoint", "--session", &sid, "--goal", "g"]).env("RCP_HOME", &h.home).current_dir(&ws).output().unwrap();
     assert!(o.status.success());

@@ -8,12 +8,12 @@
 //!
 //! Both are idempotent on the checkpoint ID, so a retry after a lost acknowledgment is safe.
 
+use crate::sys;
 use serde::{Deserialize, Serialize};
 use serde_json::{json, Value};
 use std::collections::BTreeMap;
 use std::fs::{self, OpenOptions};
 use std::io::Write;
-use std::os::unix::fs::OpenOptionsExt;
 use std::path::{Path, PathBuf};
 use std::time::Duration;
 
@@ -172,9 +172,12 @@ impl PierConfig {
     /// Atomic write with owner-only permissions.
     pub fn save(&self, home: &Path) -> std::io::Result<()> {
         fs::create_dir_all(home)?;
+        // Windows files are as private as their folder, and rcpd may not have closed it yet.
+        #[cfg(windows)]
+        sys::private_dir(home)?;
         let tmp = home.join("pier.json.tmp");
         {
-            let mut f = OpenOptions::new().write(true).create(true).truncate(true).mode(0o600).open(&tmp)?;
+            let mut f = sys::private(OpenOptions::new().write(true).create(true).truncate(true)).open(&tmp)?;
             f.write_all(serde_json::to_string_pretty(self).map_err(std::io::Error::other)?.as_bytes())?;
             f.sync_all()?;
         }

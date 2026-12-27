@@ -57,6 +57,21 @@ fn rules_come_at_the_start_and_again_after_a_compaction() {
 }
 
 #[test]
+fn a_failed_tool_brings_the_packet_too() {
+    let h = H::new();
+    let ws = h.ws("repo");
+    let pid = h.bind(&ws);
+    let m = marker("RULE");
+    h.remember(&pid, &m, json!({}));
+    start(&h, &ws);
+    h.hook_json(CURSOR, &ev("preCompact", &ws, json!({"trigger": "auto"})));
+    let failed = json!({"tool_name": "Shell", "tool_input": {}, "tool_use_id": "t", "cwd": "", "error_message": "exit 1", "failure_type": "error", "duration": 5, "is_interrupt": false});
+    let r = h.hook_json(CURSOR, &ev("postToolUseFailure", &ws, failed));
+    assert!(r["additional_context"].as_str().expect("packet").contains(&m));
+    assert_eq!(tool(&h, &ws), None, "once");
+}
+
+#[test]
 fn a_changed_rule_and_a_handoff_arrive_with_the_next_tool_result() {
     let h = H::new();
     let ws = h.ws("repo");

@@ -48,6 +48,7 @@ CREATE TABLE IF NOT EXISTS checkpoints(id TEXT PRIMARY KEY, project_id TEXT NOT 
 CREATE INDEX IF NOT EXISTS checkpoints_project ON checkpoints(project_id, created_at);
 CREATE TABLE IF NOT EXISTS events(id INTEGER PRIMARY KEY, project_id TEXT, session_id TEXT, client TEXT NOT NULL, kind TEXT NOT NULL, gap INTEGER NOT NULL, detail_json TEXT, occurred_at INTEGER NOT NULL, recorded_at INTEGER NOT NULL);
 CREATE INDEX IF NOT EXISTS events_session ON events(session_id, gap);
+CREATE INDEX IF NOT EXISTS events_gaps ON events(project_id, id) WHERE gap=1;
 CREATE TABLE IF NOT EXISTS outbox(checkpoint_id TEXT NOT NULL, sink TEXT NOT NULL, project_id TEXT NOT NULL, status TEXT NOT NULL, attempts INTEGER NOT NULL DEFAULT 0, last_error TEXT, updated_at INTEGER NOT NULL, confirmed_at INTEGER, receipt TEXT, PRIMARY KEY(checkpoint_id, sink));
 CREATE INDEX IF NOT EXISTS outbox_pending ON outbox(sink, project_id, attempts, updated_at) WHERE status='pending';
 CREATE TABLE IF NOT EXISTS pier_pull_errors(project_id TEXT PRIMARY KEY REFERENCES projects(id), error TEXT NOT NULL, tried_at INTEGER NOT NULL);
@@ -236,6 +237,14 @@ fn validate_event(e: &str) -> Result<(), RpcError> {
     }
 }
 
+/// A finished commitment never comes due again, so a new text for it would silently do nothing.
+fn need_open(m: &Memory) -> Result<(), RpcError> {
+    match m.status.as_deref() {
+        None | Some("open") => Ok(()),
+        Some(s) => Err(RpcError::conflict(format!("commitment {} is already {s}; make a new one instead", m.id), m.revision)),
+    }
+}
+
 fn validate_scope(s: &Scope) -> Result<(), RpcError> {
     match s.audience.as_str() {
         "all" | "main" => {
@@ -365,7 +374,16 @@ impl Store {
     // ------------------------------------------------------------ projects
 
     fn resolve_path(c: &Connection, path: &str) -> Result<Option<(String, String)>, RpcError> {
-        let canon = std::fs::canonicalize(path).unwrap_or_else(|_| PathBuf::from(path));
+        let path = Path::new(path);
+        // The runtime's own folder means nothing to a client.
+        if !path.is_absolute() {
+            return Ok(None);
+        }
+        // A folder that is gone, like a removed worktree, still belongs where it was.
+        let canon = path
+            .ancestors()
+            .find_map(|a| Some(crate::sys::canonicalize(a).ok()?.join(path.strip_prefix(a).ok()?)))
+            .unwrap_or_else(|| PathBuf::from(path));
         let mut stmt = c.prepare_cached("SELECT path, project_id FROM bindings")?;
         let rows = stmt.query_map([], |r| Ok((r.get::<_, String>(0)?, r.get::<_, String>(1)?)))?;
         let mut best: Option<(String, String)> = None;
@@ -400,7 +418,10 @@ impl Store {
             project_id: Option<String>,
         }
         let a: P = p(params)?;
-        let canon = std::fs::canonicalize(&a.path)
+        if !Path::new(&a.path).is_absolute() {
+            return Err(RpcError::invalid_params(format!("path {:?} must be absolute", a.path)));
+        }
+        let canon = crate::sys::canonicalize(&a.path)
             .map_err(|e| RpcError::invalid_params(format!("path {:?}: {e}", a.path)))?;
         if !canon.is_dir() {
             return Err(RpcError::invalid_params("path must be a directory"));
@@ -617,16 +638,19 @@ impl Store {
         let a: P = p(params)?;
         let s = Self::need_session(&self.conn, &a.session_id)?;
         let n: i64 = self.conn.query_row("SELECT COUNT(*) FROM checkpoints WHERE session_id=?1", [&s.id], |r| r.get(0))?;
-        // Turns (events of kind "turn") recorded since this session's last checkpoint.
-        let turns: i64 = self.conn.query_row(
-            "SELECT COUNT(*) FROM events WHERE session_id=?1 AND kind='turn' AND id > COALESCE(
-               (SELECT MAX(id) FROM events WHERE session_id=?1 AND kind='checkpoint.appended'), 0)",
-            [&s.id],
-            |r| r.get(0),
-        )?;
+        // Turns (events of kind "turn") recorded since this session's last event of another kind.
+        let turns_since = |kind: &str| -> Result<i64, RpcError> {
+            Ok(self.conn.query_row(
+                "SELECT COUNT(*) FROM events WHERE session_id=?1 AND kind='turn' AND id > COALESCE(
+                   (SELECT MAX(id) FROM events WHERE session_id=?1 AND kind=?2), 0)",
+                [s.id.as_str(), kind],
+                |r| r.get(0),
+            )?)
+        };
         let mut v = session_json(&s);
         v["checkpoint_count"] = json!(n);
-        v["turns_since_checkpoint"] = json!(turns);
+        v["turns_since_checkpoint"] = json!(turns_since("checkpoint.appended")?);
+        v["turns_since_nudge"] = json!(turns_since("nudge.checkpoint")?);
         Ok(json!({"session": v}))
     }
 
@@ -746,6 +770,7 @@ impl Store {
                     m.revision,
                 ));
             }
+            need_open(&m)?;
             if a.project_id.as_ref().is_some_and(|x| *x != m.project_id) || a.kind.as_ref().is_some_and(|k| *k != m.kind) {
                 return Err(RpcError::invalid_params("a revision keeps the memory's project and kind"));
             }
@@ -816,6 +841,7 @@ impl Store {
             if m.state == "revoked" {
                 return Err(RpcError::revoked(&m.id, m.revision));
             }
+            need_open(&m)?;
             let base = base.unwrap_or(-1);
             if m.revision != base {
                 return Err(RpcError::conflict(
@@ -1160,7 +1186,7 @@ impl Store {
         let mut references = vec![];
         let mut inst_out = vec![];
         for m in &instructions {
-            let cost = m.text.len() + 64;
+            let cost = m.text.chars().count() + 64;
             if used + cost <= budget {
                 used += cost;
                 inst_out.push(json!({"id": m.id, "revision": m.revision, "text": m.text, "scope": m.scope, "owner": m.owner, "confirmed_at": fmt_time(m.updated_at)}));
@@ -1196,7 +1222,7 @@ impl Store {
                         }
                     }
                 }
-                let cost = serde_json::to_string(&cv)?.len();
+                let cost = serde_json::to_string(&cv)?.chars().count();
                 if used + cost <= budget {
                     used += cost;
                     checkpoint = cv;
@@ -1210,7 +1236,7 @@ impl Store {
         }
         let mut com_out = vec![];
         for m in &eligible {
-            let cost = m.text.len() + 96;
+            let cost = m.text.chars().count() + 96;
             let presented: i64 = tx.query_row("SELECT COUNT(*) FROM presentations WHERE memory_id=?1", [&m.id], |r| r.get(0))?;
             if used + cost <= budget {
                 used += cost;

@@ -7,7 +7,7 @@ on:
   push:
     branches: [main]
   pull_request:
-    paths: [.github/workflows/release.yml, scripts/install.sh, Cargo.toml, Cargo.lock]
+    paths: [.github/workflows/release.yml, scripts/install.sh, scripts/install.ps1, scripts/test-windows.ps1, Cargo.toml, Cargo.lock]
   workflow_dispatch:
 
 permissions:
@@ -55,9 +55,13 @@ jobs:
           # Static, so one file runs on any distribution.
           - { target: x86_64-unknown-linux-musl, os: ubuntu-latest }
           - { target: aarch64-unknown-linux-musl, os: ubuntu-24.04-arm }
+          - { target: x86_64-pc-windows-msvc, os: windows-latest }
     env:
       TARGET: ${{ matrix.target }}
       MACOSX_DEPLOYMENT_TARGET: "11.0"
+    defaults:
+      run:
+        shell: bash
     steps:
       - uses: actions/checkout@v4
       - name: Add the target
@@ -70,14 +74,27 @@ jobs:
       - name: Build
         run: cargo build --release --workspace --locked --target "$TARGET"
       - name: Pack
+        if: runner.os != 'Windows'
         run: |
           mkdir -p dist/pack
           for b in rcp rcpd rcp-claude rcp-codex rcp-cursor rcp-antigravity rcp-probe; do
             cp "target/$TARGET/release/$b" dist/pack/
           done
           tar -czf "dist/rcp-$TARGET.tar.gz" -C dist/pack rcp rcpd rcp-claude rcp-codex rcp-cursor rcp-antigravity rcp-probe
+      - name: Pack
+        if: runner.os == 'Windows'
+        shell: pwsh
+        run: |
+          New-Item -ItemType Directory dist | Out-Null
+          $bins = 'rcp', 'rcpd', 'rcpw', 'rcp-claude', 'rcp-codex', 'rcp-cursor', 'rcp-antigravity', 'rcp-probe'
+          Compress-Archive ($bins | ForEach-Object { "target\$env:TARGET\release\$_.exe" }) "dist\rcp-$env:TARGET.zip"
+      # Windows PowerShell 5.1, the one every Windows has.
       - name: Install from the package
-        if: matrix.target != 'x86_64-apple-darwin'
+        if: runner.os == 'Windows'
+        shell: powershell
+        run: scripts\test-windows.ps1 "dist\rcp-$env:TARGET.zip"
+      - name: Install from the package
+        if: runner.os != 'Windows' && matrix.target != 'x86_64-apple-darwin'
         run: |
           mkdir -p site/latest/download
           cp "dist/rcp-$TARGET.tar.gz" site/latest/download/
@@ -87,7 +104,9 @@ jobs:
       - uses: actions/upload-artifact@v4
         with:
           name: rcp-${{ matrix.target }}
-          path: dist/*.tar.gz
+          path: |
+            dist/*.tar.gz
+            dist/*.zip
           if-no-files-found: error
 
   publish:
@@ -108,9 +127,9 @@ jobs:
           GH_TOKEN: ${{ github.token }}
           TAG: v${{ needs.version.outputs.version }}
         run: |
-          cp scripts/install.sh dist/
+          cp scripts/install.sh scripts/install.ps1 dist/
           cd dist
-          [ "$(ls *.tar.gz | wc -l)" -eq 4 ]
-          sha256sum *.tar.gz install.sh > SHA256SUMS
+          [ "$(ls *.tar.gz *.zip | wc -l)" -eq 5 ]
+          sha256sum *.tar.gz *.zip install.sh install.ps1 > SHA256SUMS
           # gh uploads to a draft first, so nobody downloads a half-finished release.
           gh release create "$TAG" --repo "$GITHUB_REPOSITORY" --target "$GITHUB_SHA" --title "RCP ${TAG#v}" --generate-notes ./*

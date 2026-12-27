@@ -9,7 +9,7 @@
 //! Codex requires hooks to be reviewed and trusted (`/hooks`) unless they are managed
 //! or the run passes `--dangerously-bypass-hook-trust`. This binary never changes that.
 
-use rcp_core::adapter::{dispatch, exe_and_home, hooks_json, CODEX};
+use rcp_core::adapter::{command_line, dispatch, exe_and_home, hooks_json, Shell, CODEX};
 
 fn main() {
     let args: Vec<String> = std::env::args().skip(1).collect();
@@ -19,9 +19,18 @@ fn main() {
     match args.first().map(String::as_str) {
         Some("settings") => {
             let (exe, home) = exe_and_home();
-            let cmd = format!("RCP_HOME='{home}' '{exe}' hook");
+            let mut hooks = hooks_json(&command_line("hook", Shell::Any), &[]);
+            if cfg!(windows) {
+                // Codex runs hooks in the user's shell there, PowerShell or cmd.
+                for group in hooks["hooks"].as_object_mut().unwrap().values_mut() {
+                    group[0]["hooks"][0]["commandWindows"] = command_line("hook", Shell::Native).into();
+                }
+            }
             println!("# hooks.json for $CODEX_HOME/hooks.json or <repo>/.codex/hooks.json; review and trust with /hooks");
-            println!("{}", serde_json::to_string_pretty(&hooks_json(&cmd, &[])).unwrap());
+            println!("{}", serde_json::to_string_pretty(&hooks).unwrap());
+            if cfg!(windows) {
+                return;
+            }
             println!("\n# or, for a single run, these codex flags (paths must not contain spaces or quotes):");
             let cmd1 = format!("env RCP_HOME={home} {exe} hook");
             for ev in ["SessionStart", "UserPromptSubmit", "SubagentStart", "SubagentStop", "PreCompact", "PostCompact", "Stop", "SessionEnd"] {

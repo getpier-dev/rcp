@@ -69,7 +69,7 @@ fn rules_come_at_the_start_and_right_after_a_compaction() {
     h.remember(&pid, &m, json!({}));
     let mut c = Chat::new(&h, &ws, "ec33ebf9");
     let first = c.say("fix the bug").expect("packet");
-    assert!(first.contains(&m) && first.contains("event=\"session.start\"") && first.contains("BypassSandbox"), "{first}");
+    assert!(first.contains(&m) && first.contains("event=\"session.start\"") && first.contains("Don't try there first") && first.contains("BypassSandbox: true"), "{first}");
     let sid = sid_of(&first);
     assert_eq!(c.call(), None, "once, not on every model call");
     c.log("CHECKPOINT");
@@ -198,4 +198,27 @@ fn it_works_without_a_log_and_answers_broken_input() {
     for v in [json!(null), json!({}), json!({"conversationId": 3})] {
         assert_eq!(h.hook_json(ANTIGRAVITY, &v), json!({}));
     }
+}
+
+/// The app runs the model's command without the hook's RCP_HOME, so the command has to name it.
+#[test]
+fn the_command_in_the_packet_reaches_the_same_rcpd() {
+    let h = H::new();
+    let ws = h.ws("a repo");
+    h.bind(&ws);
+    let mut chat = Chat::new(&h, &ws, "conv-home");
+    let text = chat.say("hi").unwrap();
+    let from = text.find("running in your shell: `").unwrap() + 24;
+    let line = &text[from..from + text[from..].find(" --decision").unwrap()];
+    let run = |line: &str| {
+        let (sh, flags) = if cfg!(windows) { ("powershell", &["-NoProfile", "-Command"][..]) } else { ("sh", &["-c"][..]) };
+        std::process::Command::new(sh).args(flags).arg(line).current_dir(&ws)
+            .env("HOME", &h.dir).env("USERPROFILE", &h.dir).env_remove("RCP_HOME").env_remove("RCP_SOCKET").output().unwrap()
+    };
+    let o = run(line);
+    assert!(o.status.success(), "{line}: {o:?}");
+    assert!(String::from_utf8_lossy(&o.stdout).contains("saved locally"), "{o:?}");
+    let at = line.find(" --home ").unwrap();
+    let without = format!("{}{}", &line[..at], &line[at + line[at..].find(" checkpoint").unwrap()..]);
+    assert!(!run(&without).status.success(), "without the folder it finds no rcpd: {without}");
 }

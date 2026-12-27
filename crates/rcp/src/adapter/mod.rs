@@ -13,7 +13,8 @@ pub mod hook;
 mod state;
 pub mod usage;
 
-use crate::client::{default_home, socket_path, Client, ClientError};
+use crate::client::{default_home, socket_path, standard_home, Client, ClientError};
+use crate::sys;
 use std::sync::OnceLock;
 use std::time::Duration;
 
@@ -60,8 +61,13 @@ pub const CODEX: Profile = Profile {
     env_prefix: "RCP_CODEX",
     label: "Codex",
     dialect: Dialect::Claude,
-    sandbox_help: "`rcp-codex settings` prints a permission profile that allows it while keeping the internet blocked",
-    sandboxed: false,
+    // The permission profile names a Unix socket, which Codex only supports on macOS and Linux.
+    sandbox_help: if cfg!(windows) {
+        "run the same command again outside the sandbox and let the user approve it"
+    } else {
+        "`rcp-codex settings` prints a permission profile that allows it while keeping the internet blocked"
+    },
+    sandboxed: cfg!(windows),
 };
 
 pub const CURSOR: Profile = Profile {
@@ -82,7 +88,11 @@ pub const ANTIGRAVITY: Profile = Profile {
     env_prefix: "RCP_ANTIGRAVITY",
     label: "Antigravity",
     dialect: Dialect::Antigravity,
-    sandbox_help: "run the same command again with BypassSandbox and let the user approve it; they can add an allow rule for the command, with its full path, in Antigravity's permissions to stop being asked",
+    sandbox_help: if cfg!(windows) {
+        "run it with `BypassSandbox: true` and let the user approve it"
+    } else {
+        "run it with `BypassSandbox: true` and let the user approve it; to stop being asked, they can allow the program, with its full path, under Settings > Permissions"
+    },
     sandboxed: true,
 };
 
@@ -102,18 +112,22 @@ impl Profile {
     }
 
     /// How the model should invoke the bridge: the bare name if it is on PATH, else the full path.
+    /// It names a data folder that isn't the standard one, or the command would ask another rcpd.
+    /// Claude Code gets the folder from its settings, and its permission rules start at the name.
     pub fn bridge_cmd(&self) -> String {
         if let Ok(c) = std::env::var("RCP_BRIDGE_CMD") {
             return c;
         }
         let exe = std::env::current_exe().ok();
         let on_path = std::env::var_os("PATH").is_some_and(|p| {
-            std::env::split_paths(&p).any(|d| exe.as_ref().is_some_and(|e| d.join(self.bin) == *e))
+            std::env::split_paths(&p).any(|d| exe.as_ref().is_some_and(|e| d.join(sys::exe(self.bin)) == *e))
         });
-        match exe {
-            Some(e) if !on_path => e.to_string_lossy().to_string(),
+        let cmd = match exe {
+            Some(e) if !on_path => program(&e, Shell::Any),
             _ => self.bin.into(),
-        }
+        };
+        let home = default_home();
+        if self.client == CLAUDE.client || home == standard_home() { cmd } else { format!("{cmd} --home {}", program(&home, Shell::Any)) }
     }
 }
 
@@ -122,6 +136,10 @@ pub fn packet_text(packet: &serde_json::Value) -> String {
     let p = profile();
     let text = crate::render::render_packet(packet, Some(&p.bridge_cmd()));
     match text.strip_suffix("</rcp-memory>") {
+        // Its sandbox can't even start RCP's programs, and its own rules say to try there first.
+        Some(body) if p.dialect == Dialect::Antigravity => {
+            format!("{body}These commands can't run inside Antigravity's command sandbox. Don't try there first: for each one, {}.\n</rcp-memory>", p.sandbox_help)
+        }
         Some(body) if p.sandboxed => {
             format!("{body}{}'s command sandbox can block these commands. If one fails there, nothing was saved: {}.\n</rcp-memory>", p.label, p.sandbox_help)
         }
@@ -162,10 +180,84 @@ fn project_dir(c: &mut Client, dirs: &[String]) -> Option<String> {
     Some(if found.len() == 1 { found[0].1 } else { first }.clone())
 }
 
+/// Which shell a command line is for. Only Windows makes a difference between them.
+#[derive(Clone, Copy, PartialEq, Eq)]
+pub enum Shell {
+    /// Git Bash or PowerShell: forward slashes, since Bash drops backslashes.
+    Any,
+    /// PowerShell or cmd: backslashes, since cmd takes a slash for an option.
+    Native,
+}
+
+fn program(p: &std::path::Path, shell: Shell) -> String {
+    #[cfg(windows)]
+    {
+        let p = sys::unquoted(p);
+        let s = p.to_string_lossy();
+        let s = if shell == Shell::Any { s.replace('\\', "/") } else { s.to_string() };
+        if sys::is_unquoted(&p) { s } else { format!("\"{s}\"") }
+    }
+    #[cfg(not(windows))]
+    {
+        let _ = shell;
+        quoted(&p.to_string_lossy())
+    }
+}
+
+/// A word for a Unix shell, in quotes only if it needs them.
+#[cfg(not(windows))]
+fn quoted(s: &str) -> String {
+    if s.chars().all(|c| c.is_alphanumeric() || "/._-+@%:,".contains(c)) { s.into() } else { single_quoted(s) }
+}
+
+fn single_quoted(s: &str) -> String {
+    format!("'{}'", s.replace('\'', r"'\''"))
+}
+
+/// The command line an app runs for `sub` (`hook`, `statusline`). It names the data folder, as
+/// apps don't pass RCP_HOME on. Windows shells share no way to set a variable for one command,
+/// so there it is an option, left out when it is the standard folder.
+pub fn command_line(sub: &str, shell: Shell) -> String {
+    let (exe, home) = exe_and_home();
+    if cfg!(windows) {
+        let cmd = format!("{} {sub}", program(exe.as_ref(), shell));
+        return if default_home() == standard_home() { cmd } else { format!("{cmd} --home {}", program(home.as_ref(), shell)) };
+    }
+    format!("RCP_HOME={} {} {sub}", single_quoted(&home), single_quoted(&exe))
+}
+
+/// Permission rules that let the model run the bridge commands without asking.
+pub fn allow_rules() -> Vec<String> {
+    let exe = exe_and_home().0;
+    let mut out = vec![];
+    for sub in ["checkpoint", "recall", "propose", "complete"] {
+        if cfg!(windows) {
+            // Setup puts the folder on PATH, so the packet can name the program either way.
+            for tool in ["Bash", "PowerShell"] {
+                out.push(format!("{tool}({} {sub}:*)", program(exe.as_ref(), Shell::Any)));
+                out.push(format!("{tool}({} {sub}:*)", profile().bin));
+            }
+        } else {
+            out.push(format!("Bash({} {sub}:*)", program(exe.as_ref(), Shell::Any)));
+        }
+    }
+    out
+}
+
 /// Entry point for an adapter binary. Returns false if `cmd` is not an adapter command.
 pub fn dispatch(p: &'static Profile, args: &[String]) -> bool {
     let _ = PROFILE.set(p);
+    let args = match args {
+        [flag, home, rest @ ..] if flag == "--home" => {
+            std::env::set_var("RCP_HOME", home);
+            rest
+        }
+        _ => args,
+    };
     let cmd = args.first().map(String::as_str).unwrap_or("");
+    if let (true, Some("--home"), Some(h)) = (matches!(cmd, "hook" | "statusline"), args.get(1).map(String::as_str), args.get(2)) {
+        std::env::set_var("RCP_HOME", h);
+    }
     match cmd {
         "hook" => hook::run(),
         "checkpoint" | "recall" | "propose" | "complete" => bridge::run(cmd, &args[1..]),
@@ -193,6 +285,15 @@ pub fn exe_and_home() -> (String, String) {
     (exe, default_home().to_string_lossy().to_string())
 }
 
+/// Run a command line the way Claude Code would: on Windows in Git Bash if that is what called
+/// us, else in PowerShell.
+fn shell_command(line: &str) -> std::process::Command {
+    let powershell = cfg!(windows) && std::env::var_os("MSYSTEM").is_none();
+    let mut c = std::process::Command::new(if powershell { "powershell" } else { "sh" });
+    c.args(if powershell { &["-NoProfile", "-Command"][..] } else { &["-c"] }).arg(line);
+    c
+}
+
 /// `rcp-claude statusline`: cache the status line's `rate_limits` for the hooks (Claude Code
 /// gives hooks no usage figures), then print the user's own status line if
 /// `RCP_STATUSLINE_CMD` is set, else a short usage line. No socket call: it must stay fast.
@@ -206,7 +307,7 @@ pub fn statusline() {
         usage::cache_write(profile().client, sid, u, crate::time::Clock::System.now_ms());
     }
     if let Ok(cmd) = std::env::var("RCP_STATUSLINE_CMD") {
-        if let Ok(mut child) = std::process::Command::new("sh").arg("-c").arg(&cmd).stdin(std::process::Stdio::piped()).spawn() {
+        if let Ok(mut child) = shell_command(&cmd).stdin(std::process::Stdio::piped()).spawn() {
             if let Some(mut si) = child.stdin.take() {
                 let _ = si.write_all(raw.as_bytes());
             }
@@ -217,5 +318,21 @@ pub fn statusline() {
     match u.filter(|u| !u.windows.is_empty()) {
         Some(u) => println!("RCP · {}", u.windows.iter().map(|w| format!("{} {:.0}%", w.name, w.used_percent)).collect::<Vec<_>>().join(" · ")),
         None => println!("RCP"),
+    }
+}
+
+#[cfg(all(test, unix))]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn odd_folders_survive_the_shell() {
+        for p in ["/opt/rcp/bin", "/My Programs/rcp", "/Users/o'brien/$x"] {
+            for word in [quoted(p), single_quoted(p)] {
+                let o = std::process::Command::new("sh").arg("-c").arg(format!("printf %s {word}")).output().unwrap();
+                assert_eq!(String::from_utf8_lossy(&o.stdout), p);
+            }
+        }
+        assert_eq!(quoted("/opt/rcp/bin"), "/opt/rcp/bin");
     }
 }

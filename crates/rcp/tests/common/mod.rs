@@ -36,7 +36,7 @@ impl H {
     pub fn with_mock(mock: bool) -> H {
         let dir = std::env::temp_dir().join(format!("rcpt-{}", &rcp_core::ids::new_id("x")[2..10]));
         std::fs::create_dir_all(&dir).unwrap();
-        let dir = std::fs::canonicalize(dir).unwrap();
+        let dir = rcp_core::sys::canonicalize(dir).unwrap();
         let home = dir.join("home");
         let clock = dir.join("clock");
         std::fs::write(&clock, "2026-12-01T09:00:00Z").unwrap();

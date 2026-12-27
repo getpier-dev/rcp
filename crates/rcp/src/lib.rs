@@ -14,6 +14,7 @@ pub mod setup;
 pub mod sink;
 mod snapshot;
 pub mod store;
+pub mod sys;
 pub mod time;
 
 pub use error::RpcError;

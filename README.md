@@ -8,7 +8,7 @@
 [![License: Apache-2.0](https://img.shields.io/badge/license-Apache--2.0-blue.svg)](LICENSE)
 [![Protocol](https://img.shields.io/badge/protocol-RCP%200.1-6f42c1.svg)](SPEC.md)
 [![Rust](https://img.shields.io/badge/rust-stable-orange.svg?logo=rust)](https://www.rust-lang.org)
-[![Platforms](https://img.shields.io/badge/platform-macOS%20%7C%20Linux-lightgrey.svg)](#install)
+[![Platforms](https://img.shields.io/badge/platform-macOS%20%7C%20Linux%20%7C%20Windows-lightgrey.svg)](#install)
 [![Claude Code](https://img.shields.io/badge/Claude%20Code-adapter-d97757.svg)](#claude-code)
 [![Codex CLI](https://img.shields.io/badge/Codex%20CLI-adapter-10a37f.svg)](#codex-cli)
 [![Cursor](https://img.shields.io/badge/Cursor-preview-555555.svg)](#cursor)
@@ -37,7 +37,7 @@ restart, to a delegated agent before it starts, at handoff, and across tools.
 ## Highlights
 
 - **Local only.** No account, no cloud service, no model API key. One foreground
-  process per user (`rcpd`), a `0600` Unix socket, SQLite.
+  process per user (`rcpd`), a private local socket, SQLite.
 - **Open wire contract.** JSON-RPC 2.0, [versioned spec](SPEC.md) and
   [JSON Schema](schemas/rcp-0.1.schema.json). Storage is not part of the contract; an
   [independent client](crates/rcp-probe) is built from the spec alone.
@@ -99,10 +99,17 @@ On macOS or Linux, Intel or ARM:
 curl -fsSL https://github.com/getpier-dev/rcp/releases/latest/download/install.sh | sh
 ```
 
+On Windows, in PowerShell (no administrator needed):
+
+```powershell
+irm https://github.com/getpier-dev/rcp/releases/latest/download/install.ps1 | iex
+```
+
 This downloads the build GitHub made for your computer, checks it against the release's
 checksums, puts it in `~/.local/share/rcp/bin` and runs `rcp setup`. **Run the same command to
 update.** To set up only some apps, name them: `… | sh -s -- claude codex service`. To read the
-script first, open [scripts/install.sh](scripts/install.sh).
+script first, open [scripts/install.sh](scripts/install.sh) or
+[scripts/install.ps1](scripts/install.ps1), which also shows how to name apps on Windows.
 
 You get `rcpd` (runtime), `rcp` (your CLI), `rcp-claude`, `rcp-codex`, `rcp-cursor`,
 `rcp-antigravity` (adapters) and `rcp-probe` (reference client).
@@ -116,6 +123,19 @@ to trust new hooks (`/hooks`). `rcp setup remove` undoes all of it. Then bind ea
 
 Running setup again keeps options you put in front of RCP's hook commands, like
 `RCP_CLAUDE_NUDGE_TURNS=1`.
+
+### Windows
+
+Needs 64-bit Windows 10 (1803) or newer. These parts differ:
+
+- Setup adds the programs' folder to your PATH instead of linking them, and `rcpw` keeps `rcpd`
+  running, started at login from your own `Run` registry key. Its log is `~\.rcp\rcpd.log`.
+- Hook commands work in Git Bash, PowerShell and cmd. They take no options in front; set
+  `RCP_CLAUDE_NUDGE_TURNS` and the like as environment variables. A folder with a space in its
+  name is written in its short form (`JANEDO~1`). On a drive without short names, install to a
+  folder without spaces (`$env:RCP_INSTALL_DIR`).
+- Type the Pier key in PowerShell or Windows Terminal. Some Git Bash windows can't hide it.
+- RCP inside WSL is a separate Linux install with its own memory.
 
 ### Build from source
 
@@ -175,7 +195,7 @@ yourself.
 | `UserPromptSubmit` | prompt starting with `handoff` → full recall for `handoff`; otherwise a delta recall that injects only if a rule was revised or revoked |
 | `SubagentStart` | link the child under the parent (`agent_id`, `agent_type`), recall for `subagent.start`, inject into the child |
 | `SubagentStop` | record the observed stop. A child with no checkpoint is asked once to record one; if it still has none, that becomes a gap for the parent |
-| `Stop` | flush the opt-in sink; after N turns without a checkpoint (`RCP_CLAUDE_NUDGE_TURNS`, default 3, 0 = off), ask once to checkpoint |
+| `Stop` | flush the opt-in sink; after N turns without a checkpoint (`RCP_CLAUDE_NUDGE_TURNS`, default 3, 0 = off), ask once to checkpoint, and again after N more |
 | `PreCompact`, `PostCompact`, `SessionEnd` | record lifecycle evidence only |
 | runtime unreachable | the event is spooled to `$RCP_HOME/spool` and the model is told memory was not restored. On reconnect the spool is replayed as `adapter_unavailable` gaps |
 
@@ -224,7 +244,7 @@ sandbox permission profile. It never trusts hooks for you.
 |---|---|
 | `sessionStart` | register the chat (its `conversation_id`), inject the packet as `additional_context` |
 | `beforeSubmitPrompt` | record the turn. This hook can't add context, so a changed rule or a `handoff` is queued |
-| `postToolUse` | inject what is queued. With nothing queued it returns without asking `rcpd` |
+| `postToolUse`, `postToolUseFailure` | inject what is queued. With nothing queued it returns without asking `rcpd` |
 | `preCompact` | record it and queue a full packet |
 | `stop` | flush the opt-in sink; ask once for a checkpoint after N turns (`RCP_CURSOR_NUDGE_TURNS`), or show the commitments of a handoff that used no tool, as `followup_message` |
 
@@ -259,7 +279,10 @@ app, its CLI and its IDE share; `rcp-antigravity settings` only prints it.
   only what was added and keeps only the entries' types. That format isn't documented, so it may
   change; if the log can't be read, compactions go unnoticed.
 * **Subagents** are linked to their top-level chat (`rootConversationId`), not to a subagent in between.
-* **Sandbox:** as in Cursor. Add the allow rule `rcp setup antigravity` prints to stop being asked.
+* **Sandbox:** Antigravity's command sandbox can't start RCP's programs, so the packet tells the
+  model to save with `BypassSandbox: true`, which you approve. To stop being asked, add the path
+  `rcp setup antigravity` prints under Settings > Permissions. On Windows Antigravity only matches
+  whole commands, so it asks each time.
 
 Both adapters keep one small file per chat under `$RCP_HOME/hooks/` with what is still to be shown.
 It holds no prompt text and no memory.
@@ -312,7 +335,8 @@ What the adapter does:
 ## Security model
 
 - Only processes running as your uid can connect (socket `0600`, `0700` directory,
-  peer-uid check).
+  peer-uid check). On Windows the access list of `$RCP_HOME`, which the socket inherits, lets in
+  only you, SYSTEM and administrators.
 - The user role needs `$RCP_HOME/user.token`. Adapters never read it, so hooks and
   bridge commands can only propose.
 - **Any process with your uid can read that token**, including an agent's shell
@@ -364,7 +388,9 @@ crates/rcp/            runtime library + binaries
   src/store.rs           SQLite implementation of every method (private layout)
   src/server.rs          socket server, roles, peer-uid check
   src/adapter/           shared lifecycle adapter (hooks, bridge, usage limits)
+  src/sys/               what differs between Unix and Windows
   src/bin/rcpd.rs        the runtime (foreground)
+  src/bin/rcpw.rs        keeps rcpd running on Windows
   src/bin/rcp.rs         your CLI (user role)
   src/bin/rcp-claude/    Claude Code profile
   src/bin/rcp-codex.rs   Codex CLI profile
@@ -373,6 +399,7 @@ crates/rcp/            runtime library + binaries
 crates/rcp-probe/      independent minimal client written only from SPEC.md
 demo/                  live demos against the real CLIs
 scripts/bench.sh       latency of the hook paths
+scripts/test-windows.ps1  installs and uses a package on a Windows CI machine
 ```
 
 </details>
