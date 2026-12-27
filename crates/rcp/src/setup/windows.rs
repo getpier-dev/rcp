@@ -2,7 +2,7 @@
 //! registry, so setup needs no administrator.
 
 use super::{bin_dir, wait_ready, STOP, WATCHER_LOCK, WATCHER_SOCKET};
-use crate::client::{socket_path, standard_home};
+use crate::client::standard_home;
 use crate::sys::{self, wide, Stream};
 use std::fs::OpenOptions;
 use std::io::{self, Write};
@@ -119,10 +119,7 @@ pub fn service(rcp_home: &Path, remove: bool) -> Result<String, String> {
             .creation_flags(flags).spawn()
     };
     start(CREATE_BREAKAWAY_FROM_JOB).or_else(|_| start(0)).map_err(|e| format!("can't start {}: {e}", rcpw.display()))?;
-    wait_ready(rcp_home);
-    if Stream::connect(&socket_path(rcp_home)).is_err() {
-        return Err(format!("rcpd didn't come up; see {}", rcp_home.join("rcpd.log").display()));
-    }
+    wait_ready(rcp_home)?;
     Ok("rcpd: running now and at every login".into())
 }
 

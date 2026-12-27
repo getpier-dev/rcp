@@ -125,6 +125,9 @@ Errors use JSON-RPC codes; `error.data.kind` names the RCP error:
 → {"method":"projects/setSync","params":{"project_id":"prj_9f…","sink":"pier","enabled":true}}
 ```
 
+Paths are absolute, as the runtime does not share a client's working folder. `projects/bind`
+refuses a relative one and `projects/resolve` finds no project for it.
+
 ### sessions/register, sessions/linkChild, sessions/get, sessions/lookup, handoffs/create
 
 ```json
@@ -171,6 +174,7 @@ session without lineage and adds a `handoff_ref_rejected` note.
 ```
 
 Confirming a draft whose `base_revision` is no longer current returns `conflict`.
+So does revising a commitment that is already completed or cancelled.
 Revoking rejects pending drafts that would revise the memory. Re-sending an exact
 confirm or revoke returns `duplicate: true`.
 

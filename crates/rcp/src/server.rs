@@ -28,16 +28,21 @@ pub struct Config {
 pub fn ensure_user_token(home: &Path) -> std::io::Result<String> {
     let p = home.join("user.token");
     match fs::read_to_string(&p) {
-        Ok(t) => Ok(t.trim().to_string()),
-        Err(e) if e.kind() == std::io::ErrorKind::NotFound => {
-            let t = crate::ids::new_secret();
-            let mut f = sys::private(OpenOptions::new().write(true).create_new(true)).open(&p)?;
-            f.write_all(t.as_bytes())?;
-            f.sync_all()?;
-            Ok(t)
-        }
-        Err(e) => Err(e),
+        // An empty token would match a client that sends none, so it counts as missing.
+        Ok(t) if !t.trim().is_empty() => return Ok(t.trim().to_string()),
+        Err(e) if e.kind() != std::io::ErrorKind::NotFound => return Err(e),
+        _ => {}
     }
+    // Moved into place whole: a crash or a full disk can't leave half of it.
+    let t = crate::ids::new_secret();
+    let tmp = home.join("user.token.tmp");
+    let _ = fs::remove_file(&tmp);
+    let mut f = sys::private(OpenOptions::new().write(true).create_new(true)).open(&tmp)?;
+    f.write_all(t.as_bytes())?;
+    f.sync_all()?;
+    drop(f);
+    fs::rename(&tmp, &p)?;
+    Ok(t)
 }
 
 fn ct_eq(a: &str, b: &str) -> bool {
@@ -95,7 +100,11 @@ pub fn run(cfg: Config) -> std::io::Result<()> {
         if sink_kind == "absent" { "absent (run `rcp pier login`)" } else { sink_kind }
     );
     loop {
-        let Ok((stream, _)) = listener.accept() else { continue };
+        let Ok((stream, _)) = listener.accept() else {
+            // Out of file handles, say: that takes a moment to pass, and retrying at once is a busy loop.
+            std::thread::sleep(std::time::Duration::from_millis(50));
+            continue;
+        };
         if !sys::same_user(&stream) {
             eprintln!("rcpd: rejected connection from another user");
             continue;
@@ -115,17 +124,17 @@ fn serve(stream: Stream, sh: &Shared) -> std::io::Result<()> {
     let mut writer = stream.try_clone()?;
     let mut reader = BufReader::new(stream);
     let mut role = Role::Bridge;
-    let mut line = String::new();
+    let mut line = Vec::new();
     loop {
         line.clear();
-        if reader.read_line(&mut line)? == 0 {
+        if reader.read_until(b'\n', &mut line)? == 0 {
             return Ok(());
         }
-        if line.trim().is_empty() {
+        if line.trim_ascii().is_empty() {
             continue;
         }
         let started = Instant::now();
-        let (id, method, result) = match serde_json::from_str::<Value>(&line) {
+        let (id, method, result) = match serde_json::from_slice::<Value>(&line) {
             Err(e) => (Value::Null, String::new(), Err(RpcError::new(code::PARSE, e.to_string()))),
             Ok(req) => {
                 let id = req.get("id").cloned();
@@ -144,7 +153,9 @@ fn serve(stream: Stream, sh: &Shared) -> std::io::Result<()> {
                     _ => Err(RpcError::new(code::INVALID_REQUEST, "expected a JSON-RPC 2.0 request object")),
                 };
                 match id {
-                    None => continue, // notification: no reply
+                    None if method.is_some() => continue, // notification: no reply
+                    // Not a request at all, such as a batch. Silence would leave the client waiting.
+                    None => (Value::Null, String::new(), res),
                     Some(id) => (id, method.unwrap_or_default(), res),
                 }
             }

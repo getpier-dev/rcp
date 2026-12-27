@@ -1,7 +1,7 @@
 //! `rcp setup`: wire RCP into Claude Code, Codex, Cursor and Antigravity and keep `rcpd` running, in one step.
 //!
 //! It only adds RCP's own entries and leaves everything else in the files as it was. Each file it
-//! changes is copied to `<file>.rcp-backup` first, and `rcp setup --remove` takes RCP's entries
+//! changes is copied to `<file>.rcp-backup` first, and `rcp setup remove` takes RCP's entries
 //! out again. Codex hooks still have to be trusted in Codex (`/hooks`); setup never trusts them.
 
 use crate::sys;
@@ -214,7 +214,8 @@ pub fn strip_claude(target: &mut Value) -> usize {
 fn read_json(path: &Path) -> Result<Value, String> {
     match std::fs::read_to_string(path) {
         Ok(s) if s.trim().is_empty() => Ok(json!({})),
-        Ok(s) => serde_json::from_str(&s).map_err(|e| format!("{} isn't valid JSON ({e}); fix it and run setup again", path.display())),
+        // Notepad and older PowerShells put a byte order mark in front.
+        Ok(s) => serde_json::from_str(s.trim_start_matches('\u{feff}')).map_err(|e| format!("{} isn't valid JSON ({e}); fix it and run setup again", path.display())),
         Err(e) if e.kind() == std::io::ErrorKind::NotFound => Ok(Value::Object(Map::new())),
         Err(e) => Err(format!("can't read {}: {e}", path.display())),
     }
@@ -341,14 +342,21 @@ pub fn antigravity(remove: bool) -> Result<String, String> {
 }
 
 /// The commands printed next need rcpd answering; wait for its socket briefly.
-fn wait_ready(rcp_home: &Path) {
+fn wait_ready(rcp_home: &Path) -> Result<(), String> {
     let sock = crate::client::socket_path(rcp_home);
     for _ in 0..50 {
         if sys::Stream::connect(&sock).is_ok() {
-            return;
+            return Ok(());
         }
         std::thread::sleep(std::time::Duration::from_millis(100));
     }
+    let log = rcp_home.join("rcpd.log").display().to_string();
+    let see = match std::env::consts::OS {
+        "linux" => "`journalctl --user -u rcpd`".to_string(),
+        "macos" => format!("{log}. macOS may be asking you to let it into a folder"),
+        _ => log,
+    };
+    Err(format!("rcpd was started but doesn't answer yet; see {see}"))
 }
 
 /// How `rcp setup` talks to rcpw, the program that keeps rcpd running on Windows.

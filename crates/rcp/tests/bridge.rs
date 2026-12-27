@@ -96,3 +96,22 @@ fn an_outage_that_cannot_be_recorded_is_not_replayed_forever() {
     h.session_start("s9", &ws, "startup").unwrap();
     assert_eq!(dir.read_dir().unwrap().count(), 0);
 }
+
+#[test]
+fn words_that_lost_their_quotes_are_refused() {
+    let (h, ws, sid) = bound();
+    let (ok, out) = h.bridge_cmd(HOOK, &ws, &["checkpoint", "--session", &sid, "--goal", "fix", "the", "parser"]);
+    assert!(!ok && out.contains("the parser"), "{out}");
+    let (ok, out) = h.bridge_cmd(HOOK, &ws, &["propose", "--session", &sid, "--audience", "main", "a rule"]);
+    assert!(!ok && out.contains("--audience"), "{out}");
+}
+
+#[test]
+fn the_cli_refuses_options_it_does_not_know() {
+    let (h, ws, _) = bound();
+    for args in [&["remember", "a rule", "--audiance", "main"][..], &["checkpoints", "--limit", "abc"], &["remember", "a rule", "--audience", "--path", "."]] {
+        let (ok, out) = h.bridge_cmd(CLI, &ws, args);
+        assert!(!ok, "{args:?}: {out}");
+    }
+    assert!(h.bridge_cmd(CLI, &ws, &["list"]).1.contains("no memories"));
+}

@@ -188,8 +188,18 @@ fn program(p: &std::path::Path, shell: Shell) -> String {
     #[cfg(not(windows))]
     {
         let _ = shell;
-        p.to_string_lossy().to_string()
+        quoted(&p.to_string_lossy())
     }
+}
+
+/// A word for a Unix shell, in quotes only if it needs them.
+#[cfg(not(windows))]
+fn quoted(s: &str) -> String {
+    if s.chars().all(|c| c.is_alphanumeric() || "/._-+@%:,".contains(c)) { s.into() } else { single_quoted(s) }
+}
+
+fn single_quoted(s: &str) -> String {
+    format!("'{}'", s.replace('\'', r"'\''"))
 }
 
 /// The command line an app runs for `sub` (`hook`, `statusline`). It names the data folder, as
@@ -201,7 +211,7 @@ pub fn command_line(sub: &str, shell: Shell) -> String {
         let cmd = format!("{} {sub}", program(exe.as_ref(), shell));
         return if default_home() == standard_home() { cmd } else { format!("{cmd} --home {}", program(home.as_ref(), shell)) };
     }
-    format!("RCP_HOME='{home}' '{exe}' {sub}")
+    format!("RCP_HOME={} {} {sub}", single_quoted(&home), single_quoted(&exe))
 }
 
 /// Permission rules that let the model run the bridge commands without asking.
@@ -216,7 +226,7 @@ pub fn allow_rules() -> Vec<String> {
                 out.push(format!("{tool}({} {sub}:*)", profile().bin));
             }
         } else {
-            out.push(format!("Bash({exe} {sub}:*)"));
+            out.push(format!("Bash({} {sub}:*)", program(exe.as_ref(), Shell::Any)));
         }
     }
     out
@@ -289,5 +299,21 @@ pub fn statusline() {
     match u.filter(|u| !u.windows.is_empty()) {
         Some(u) => println!("RCP · {}", u.windows.iter().map(|w| format!("{} {:.0}%", w.name, w.used_percent)).collect::<Vec<_>>().join(" · ")),
         None => println!("RCP"),
+    }
+}
+
+#[cfg(all(test, unix))]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn odd_folders_survive_the_shell() {
+        for p in ["/opt/rcp/bin", "/My Programs/rcp", "/Users/o'brien/$x"] {
+            for word in [quoted(p), single_quoted(p)] {
+                let o = std::process::Command::new("sh").arg("-c").arg(format!("printf %s {word}")).output().unwrap();
+                assert_eq!(String::from_utf8_lossy(&o.stdout), p);
+            }
+        }
+        assert_eq!(quoted("/opt/rcp/bin"), "/opt/rcp/bin");
     }
 }

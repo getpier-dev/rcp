@@ -43,6 +43,9 @@ const USAGE: &str = "usage: rcp [--json] <command>
 scope: [--audience all|main|delegated|session] [--agent-type T] [--session S]
 events: session.start session.resume session.compact session.clear subagent.start turn handoff session.end";
 
+const FLAGS: &[&str] =
+    &["name", "project", "path", "on", "not-before", "audience", "agent-type", "session", "reason", "text", "note", "limit", "event", "url"];
+
 struct Args {
     pos: Vec<String>,
     flags: Vec<(String, String)>,
@@ -71,6 +74,13 @@ impl Args {
                 }
                 f if f.starts_with("--") => {
                     let v = it.next().unwrap_or_else(|| die(&format!("{f} needs a value")));
+                    // Ignoring one would store a rule for everyone that was meant for one session.
+                    if !FLAGS.contains(&&f[2..]) {
+                        die(&format!("unknown option {f}"));
+                    }
+                    if v.strip_prefix("--").is_some_and(|n| FLAGS.contains(&n)) {
+                        die(&format!("{f} needs a value, but {v} came next"));
+                    }
                     flags.push((f[2..].to_string(), v));
                 }
                 _ => pos.push(a),
@@ -121,7 +131,8 @@ fn project_id(c: &mut Client, a: &Args) -> String {
 
 /// `--path .` and other relative paths mean the folder as the shell sees it.
 fn abs(p: &str) -> String {
-    canonicalize(p).map(|d| d.to_string_lossy().to_string()).unwrap_or_else(|_| p.to_string())
+    // One that doesn't exist still has to name the same place to rcpd, which runs elsewhere.
+    canonicalize(p).or_else(|_| std::path::absolute(p)).map(|d| d.to_string_lossy().to_string()).unwrap_or_else(|_| p.to_string())
 }
 
 fn scope(a: &Args) -> Value {
@@ -289,7 +300,7 @@ fn main() {
             call(&mut c, "commitments/resolve", json!({"memory_id": id, "revision": cur["memory"]["revision"], "resolution": res, "note": a.flag("note")}))
         }
         "checkpoints" => {
-            let limit: i64 = a.flag("limit").and_then(|l| l.parse().ok()).unwrap_or(10);
+            let limit: i64 = a.flag("limit").map_or(10, |l| l.parse().unwrap_or_else(|_| die("--limit must be a number")));
             if let Some(s) = a.flag("session") {
                 call(&mut c, "checkpoints/list", json!({"session_id": s, "limit": limit}))
             } else {

@@ -68,7 +68,7 @@ try {
   $pathBefore = [Environment]::GetEnvironmentVariable('Path', 'User')
   Install   # nothing named, so it also changes PATH
   Install codex cursor antigravity
-  Check ((Rcpd).Count -eq 1) 'one rcpd runs'
+  Check (@(Rcpd).Count -eq 1) 'one rcpd runs'
   Check ("$([Environment]::GetEnvironmentVariable('Path', 'User'))".Split(';') -contains $dir) 'the folder is on PATH'
   $run = 'HKCU:\Software\Microsoft\Windows\CurrentVersion\Run'
   Has (Get-ItemProperty $run).RCP 'rcpw.exe"' 'it starts at login'
@@ -76,7 +76,7 @@ try {
   Check (@($acl | Where-Object { $_ -notmatch "\\$env:USERNAME$|SYSTEM$|Administrators$" }).Count -eq 0) "only this user, SYSTEM and administrators can open the database: $acl"
 
   Step 'hooks in each shell'
-  Has (& $rcp project bind $repo | Out-String) 'proj_' 'bound'
+  Has (& $rcp project bind $repo | Out-String) 'prj_' 'bound'
   $rule = 'Keep track of failed approaches'
   & $rcp remember --path $repo $rule | Out-Null
   $settings = Get-Content -Raw $claude | ConvertFrom-Json
@@ -121,16 +121,16 @@ try {
   Has (& $rcp sync status --path $repo | Out-String) '"pending": 0' 'nothing is pending'
 
   Step 'rcpd comes back after a crash'
-  $before = (Rcpd)[0].ProcessId
+  $before = @(Rcpd)[0].ProcessId
   Stop-Process -Id $before -Force
-  for ($i = 0; $i -lt 100 -and -not ((Rcpd).Count -eq 1 -and (Rcpd)[0].ProcessId -ne $before); $i++) { Start-Sleep -Milliseconds 200 }
+  for ($i = 0; $i -lt 100 -and -not (@(Rcpd).Count -eq 1 -and @(Rcpd)[0].ProcessId -ne $before); $i++) { Start-Sleep -Milliseconds 200 }
   Start-Sleep -Milliseconds 500
   Has (& $rcp list --path $repo | Out-String) $rule 'a new rcpd has the rule'
 
   Step 'update while it runs'
-  $before = (Rcpd)[0].ProcessId
+  $before = @(Rcpd)[0].ProcessId
   Install service
-  Check ((Rcpd).Count -eq 1 -and (Rcpd)[0].ProcessId -ne $before) 'the new rcpd replaced the old one'
+  Check (@(Rcpd).Count -eq 1 -and @(Rcpd)[0].ProcessId -ne $before) 'the new rcpd replaced the old one'
   Check (@(Get-ChildItem $dir -Filter '*.old-*').Count -eq 0) 'no old programs are left'
   Has (& $rcp list --path $repo | Out-String) $rule 'the record is still there'
 
@@ -165,7 +165,7 @@ try {
 
   Step 'remove'
   & $rcp setup remove
-  Check ((Rcpd).Count -eq 0) 'rcpd stopped'
+  Check (@(Rcpd).Count -eq 0) 'rcpd stopped'
   Check (-not (Get-ItemProperty $run).RCP) 'it no longer starts at login'
   Check ("$([Environment]::GetEnvironmentVariable('Path', 'User'))" -eq "$pathBefore") 'PATH is as before'
   $left = Get-Content -Raw $claude | ConvertFrom-Json

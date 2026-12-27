@@ -70,7 +70,7 @@ pub fn service(rcp_home: &Path, remove: bool) -> Result<String, String> {
         if !started {
             return Err(format!("launchctl couldn't start {}; try `launchctl bootstrap {domain} {}`", LABEL, path.display()));
         }
-        wait_ready(rcp_home);
+        wait_ready(rcp_home)?;
         Ok(format!("rcpd: running now and at every login ({})", path.display()))
     } else {
         let path = home().join(".config/systemd/user/rcpd.service");
@@ -88,7 +88,7 @@ pub fn service(rcp_home: &Path, remove: bool) -> Result<String, String> {
         {
             return Err(format!("systemd didn't start it; the unit is at {}. Without systemd, run rcpd yourself.", path.display()));
         }
-        wait_ready(rcp_home);
+        wait_ready(rcp_home)?;
         Ok(format!("rcpd: running now and at every login ({})", path.display()))
     }
 }

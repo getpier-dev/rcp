@@ -27,6 +27,8 @@ pub(super) struct Out {
     pub block: Option<String>,
     /// The session belongs to a bound project.
     pub bound: bool,
+    /// Why the event could not be handled.
+    pub failed: Option<String>,
 }
 
 impl Out {
@@ -89,6 +91,10 @@ fn claude(input: &Value) {
         Ok(mut c) => {
             replay_spool(&mut c);
             step(&mut c, &event, input, &mut out);
+            // It answered but couldn't restore anything. These apps never ask again.
+            if let (true, "SessionStart" | "SubagentStart", Some(e)) = (out.context.is_empty(), event.as_str(), out.failed.take()) {
+                out.emit(&unavailable(&e));
+            }
         }
         Err(e) => {
             spool(input, &event, &e.to_string());
@@ -111,14 +117,15 @@ pub(super) fn step(c: &mut Client, event: &str, input: &Value, out: &mut Out) ->
         Ok(()) => true,
         Err(e) => {
             eprintln!("{}: {event}: {e}", profile().bin);
+            out.failed = Some(e.to_string());
             false
         }
     }
 }
 
-pub(super) fn unavailable(e: &ClientError) -> String {
+pub(super) fn unavailable(e: &dyn std::fmt::Display) -> String {
     format!(
-        "<rcp-memory status=\"unavailable\">The RCP runtime was unreachable at {} ({e}). Standing instructions, commitments and checkpoints were NOT restored. Do not assume there are none; tell the user if it matters.</rcp-memory>",
+        "<rcp-memory status=\"unavailable\">RCP could not restore its memory at {} ({e}). Standing instructions, commitments and checkpoints were NOT restored. Do not assume there are none; tell the user if it matters.</rcp-memory>",
         fmt_time(Clock::System.now_ms())
     )
 }
