@@ -123,8 +123,9 @@ pub fn service(rcp_home: &Path, remove: bool) -> Result<String, String> {
     Ok("rcpd: running now and at every login".into())
 }
 
-/// PATH with `ours` in it, or without. Folders of an RCP installed elsewhere go; everything
-/// else keeps its place and spelling.
+/// PATH with `ours` in it, or without. Everything else keeps its place and spelling. A folder with
+/// an RCP installed elsewhere stays too, as it can hold other programs (`.cargo\bin` does); ours
+/// goes in front of it.
 fn new_path(old: &str, ours: &Path, remove: bool, other_rcp: impl Fn(&str) -> bool) -> String {
     let same = |d: &str| d.trim_end_matches('\\').eq_ignore_ascii_case(ours.to_string_lossy().trim_end_matches('\\'));
     let mut dirs: Vec<&str> = if old.is_empty() { vec![] } else { old.split(';').collect() };
@@ -132,13 +133,16 @@ fn new_path(old: &str, ours: &Path, remove: bool, other_rcp: impl Fn(&str) -> bo
         dirs.retain(|d| !same(d));
         return dirs.join(";");
     }
-    dirs.retain(|d| d.is_empty() || same(d) || !other_rcp(d));
-    let ours = ours.to_string_lossy();
-    if !dirs.iter().any(|d| same(d)) {
-        // Before the empty part a closing `;` leaves, so that removal gives back the old text.
-        let at = dirs.iter().rposition(|d| !d.is_empty()).map_or(0, |i| i + 1);
-        dirs.insert(at, &ours);
+    let other = dirs.iter().position(|d| !d.is_empty() && !same(d) && other_rcp(d));
+    let mine = dirs.iter().position(|d| same(d));
+    if mine.is_some_and(|m| other.is_none_or(|o| m < o)) {
+        return old.to_string();
     }
+    dirs.retain(|d| !same(d));
+    // Else at the end, before the empty part a closing `;` leaves, so that removal gives back the old text.
+    let at = other.unwrap_or_else(|| dirs.iter().rposition(|d| !d.is_empty()).map_or(0, |i| i + 1));
+    let ours = ours.to_string_lossy();
+    dirs.insert(at, &ours);
     dirs.join(";")
 }
 
@@ -171,10 +175,12 @@ mod tests {
         let add = |old: &str| new_path(old, ours, false, |d| d == r"D:\old\rcp");
         assert_eq!(add(""), r"C:\rcp\bin");
         assert_eq!(add(r"%USERPROFILE%\x;C:\y;"), r"%USERPROFILE%\x;C:\y;C:\rcp\bin;");
-        assert_eq!(add(r"D:\old\rcp;C:\y"), r"C:\y;C:\rcp\bin");
+        assert_eq!(add(r"C:\y;D:\old\rcp;C:\z"), r"C:\y;C:\rcp\bin;D:\old\rcp;C:\z", "the other folder stays");
+        assert_eq!(add(r"D:\old\rcp;C:\y;C:\rcp\bin"), r"C:\rcp\bin;D:\old\rcp;C:\y", "ours moves in front");
+        assert_eq!(add(r"C:\rcp\bin;D:\old\rcp"), r"C:\rcp\bin;D:\old\rcp");
         assert_eq!(add(r"c:\RCP\bin\;C:\y"), r"c:\RCP\bin\;C:\y");
         assert_eq!(new_path(r"C:\y;C:\rcp\bin;;C:\z", ours, true, |_| true), r"C:\y;;C:\z");
-        for old in ["", r"C:\y", r"C:\y;", r"%A%\x;;C:\z"] {
+        for old in ["", r"C:\y", r"C:\y;", r"%A%\x;;C:\z", r"C:\y;D:\old\rcp;"] {
             assert_eq!(new_path(&add(old), ours, true, |_| false), old, "removal gives it back");
         }
     }

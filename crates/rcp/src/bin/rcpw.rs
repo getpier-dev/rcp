@@ -61,7 +61,10 @@ mod windows {
         let _ = std::fs::remove_file(&socket);
         let listener = sys::listen(&socket, &home)?;
         std::thread::spawn(move || loop {
-            let Ok((s, _)) = listener.accept() else { continue };
+            let Ok((s, _)) = listener.accept() else {
+                std::thread::sleep(Duration::from_millis(50));
+                continue;
+            };
             let _ = s.set_read_timeout(Some(Duration::from_secs(1)));
             let mut line = String::new();
             let _ = BufReader::new(s).read_line(&mut line);
