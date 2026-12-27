@@ -5,6 +5,7 @@
 **Durable, local memory for coding agents, restored at the lifecycle boundaries where context is lost.**
 
 [![CI](https://github.com/getpier-dev/rcp/actions/workflows/ci.yml/badge.svg)](https://github.com/getpier-dev/rcp/actions/workflows/ci.yml)
+[![Release](https://img.shields.io/github/v/release/getpier-dev/rcp?label=release&color=2ea44f)](https://github.com/getpier-dev/rcp/releases/latest)
 [![License: Apache-2.0](https://img.shields.io/badge/license-Apache--2.0-blue.svg)](LICENSE)
 [![Protocol](https://img.shields.io/badge/protocol-RCP%200.1-6f42c1.svg)](SPEC.md)
 [![Rust](https://img.shields.io/badge/rust-stable-orange.svg?logo=rust)](https://www.rust-lang.org)
