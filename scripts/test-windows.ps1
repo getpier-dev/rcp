@@ -170,6 +170,11 @@ try {
   Check ("$([Environment]::GetEnvironmentVariable('Path', 'User'))" -eq "$pathBefore") 'PATH is as before'
   $left = Get-Content -Raw $claude | ConvertFrom-Json
   Check ($left.hooks.Stop.Count -eq 1 -and -not $left.hooks.SessionStart -and $left.model -eq 'x') "only the user's own settings are left"
+  foreach ($f in '.claude\settings.json', '.codex\hooks.json', '.cursor\hooks.json', '.gemini\config\hooks.json') {
+    $text = Get-Content -Raw "$env:USERPROFILE\$f"
+    if ($text -match 'rcp') { Write-Host $text }
+    Check ($text -notmatch 'rcp') "nothing of RCP is left in $f"
+  }
   Write-Host "`nAll passed." -ForegroundColor Green
 } catch {
   Write-Host "$_" -ForegroundColor Red

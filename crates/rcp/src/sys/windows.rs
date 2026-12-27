@@ -258,9 +258,15 @@ pub fn keep_pipes_to_ourselves() {
 
 /// A path the way it can go into a command line of any shell without quotes. One with spaces
 /// becomes its short name (`C:\Users\JANEDO~1`); on a drive without short names it stays as is.
+/// The last part keeps its name if it can: setup knows its own hooks by it.
 pub fn unquoted(p: &Path) -> PathBuf {
     if is_unquoted(p) {
         return p.to_path_buf();
+    }
+    if let (Some(dir), Some(name)) = (p.parent(), p.file_name()) {
+        if is_unquoted(Path::new(name)) {
+            return unquoted(dir).join(name);
+        }
     }
     let long = wide(p);
     let mut buf = vec![0u16; 1024];
@@ -274,4 +280,18 @@ pub fn unquoted(p: &Path) -> PathBuf {
 
 pub fn is_unquoted(p: &Path) -> bool {
     p.to_str().is_some_and(|s| s.chars().all(|c| c.is_alphanumeric() || matches!(c, '\\' | '/' | ':' | '.' | '-' | '_' | '~')))
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn a_program_keeps_its_name_in_a_folder_with_a_space() {
+        let dir = std::env::temp_dir().join(crate::ids::new_id("rcp x"));
+        std::fs::create_dir_all(&dir).unwrap();
+        let p = unquoted(&dir.join("rcp-antigravity.exe"));
+        assert!(p.ends_with("rcp-antigravity.exe"), "{}", p.display());
+        std::fs::remove_dir(&dir).unwrap();
+    }
 }

@@ -127,7 +127,7 @@ pub fn service(rcp_home: &Path, remove: bool) -> Result<String, String> {
 /// else keeps its place and spelling.
 fn new_path(old: &str, ours: &Path, remove: bool, other_rcp: impl Fn(&str) -> bool) -> String {
     let same = |d: &str| d.trim_end_matches('\\').eq_ignore_ascii_case(ours.to_string_lossy().trim_end_matches('\\'));
-    let mut dirs: Vec<&str> = old.split(';').collect();
+    let mut dirs: Vec<&str> = if old.is_empty() { vec![] } else { old.split(';').collect() };
     if remove {
         dirs.retain(|d| !same(d));
         return dirs.join(";");
@@ -135,10 +135,9 @@ fn new_path(old: &str, ours: &Path, remove: bool, other_rcp: impl Fn(&str) -> bo
     dirs.retain(|d| d.is_empty() || same(d) || !other_rcp(d));
     let ours = ours.to_string_lossy();
     if !dirs.iter().any(|d| same(d)) {
-        while dirs.last() == Some(&"") {
-            dirs.pop();
-        }
-        dirs.push(&ours);
+        // Before the empty part a closing `;` leaves, so that removal gives back the old text.
+        let at = dirs.iter().rposition(|d| !d.is_empty()).map_or(0, |i| i + 1);
+        dirs.insert(at, &ours);
     }
     dirs.join(";")
 }
@@ -171,9 +170,12 @@ mod tests {
         let ours = Path::new(r"C:\rcp\bin");
         let add = |old: &str| new_path(old, ours, false, |d| d == r"D:\old\rcp");
         assert_eq!(add(""), r"C:\rcp\bin");
-        assert_eq!(add(r"%USERPROFILE%\x;C:\y;"), r"%USERPROFILE%\x;C:\y;C:\rcp\bin");
+        assert_eq!(add(r"%USERPROFILE%\x;C:\y;"), r"%USERPROFILE%\x;C:\y;C:\rcp\bin;");
         assert_eq!(add(r"D:\old\rcp;C:\y"), r"C:\y;C:\rcp\bin");
         assert_eq!(add(r"c:\RCP\bin\;C:\y"), r"c:\RCP\bin\;C:\y");
         assert_eq!(new_path(r"C:\y;C:\rcp\bin;;C:\z", ours, true, |_| true), r"C:\y;;C:\z");
+        for old in ["", r"C:\y", r"C:\y;", r"%A%\x;;C:\z"] {
+            assert_eq!(new_path(&add(old), ours, true, |_| false), old, "removal gives it back");
+        }
     }
 }
