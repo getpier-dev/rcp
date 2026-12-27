@@ -195,7 +195,7 @@ yourself.
 | `UserPromptSubmit` | prompt starting with `handoff` → full recall for `handoff`; otherwise a delta recall that injects only if a rule was revised or revoked |
 | `SubagentStart` | link the child under the parent (`agent_id`, `agent_type`), recall for `subagent.start`, inject into the child |
 | `SubagentStop` | record the observed stop. A child with no checkpoint is asked once to record one; if it still has none, that becomes a gap for the parent |
-| `Stop` | flush the opt-in sink; after N turns without a checkpoint (`RCP_CLAUDE_NUDGE_TURNS`, default 3, 0 = off), ask once to checkpoint |
+| `Stop` | flush the opt-in sink; after N turns without a checkpoint (`RCP_CLAUDE_NUDGE_TURNS`, default 3, 0 = off), ask once to checkpoint, and again after N more |
 | `PreCompact`, `PostCompact`, `SessionEnd` | record lifecycle evidence only |
 | runtime unreachable | the event is spooled to `$RCP_HOME/spool` and the model is told memory was not restored. On reconnect the spool is replayed as `adapter_unavailable` gaps |
 
@@ -244,7 +244,7 @@ sandbox permission profile. It never trusts hooks for you.
 |---|---|
 | `sessionStart` | register the chat (its `conversation_id`), inject the packet as `additional_context` |
 | `beforeSubmitPrompt` | record the turn. This hook can't add context, so a changed rule or a `handoff` is queued |
-| `postToolUse` | inject what is queued. With nothing queued it returns without asking `rcpd` |
+| `postToolUse`, `postToolUseFailure` | inject what is queued. With nothing queued it returns without asking `rcpd` |
 | `preCompact` | record it and queue a full packet |
 | `stop` | flush the opt-in sink; ask once for a checkpoint after N turns (`RCP_CURSOR_NUDGE_TURNS`), or show the commitments of a handoff that used no tool, as `followup_message` |
 
@@ -279,7 +279,10 @@ app, its CLI and its IDE share; `rcp-antigravity settings` only prints it.
   only what was added and keeps only the entries' types. That format isn't documented, so it may
   change; if the log can't be read, compactions go unnoticed.
 * **Subagents** are linked to their top-level chat (`rootConversationId`), not to a subagent in between.
-* **Sandbox:** as in Cursor. Add the allow rule `rcp setup antigravity` prints to stop being asked.
+* **Sandbox:** Antigravity's command sandbox can't start RCP's programs, so the packet tells the
+  model to save with `BypassSandbox: true`, which you approve. To stop being asked, add the path
+  `rcp setup antigravity` prints under Settings > Permissions. On Windows Antigravity only matches
+  whole commands, so it asks each time.
 
 Both adapters keep one small file per chat under `$RCP_HOME/hooks/` with what is still to be shown.
 It holds no prompt text and no memory.

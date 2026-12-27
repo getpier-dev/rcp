@@ -371,7 +371,8 @@ fn read_secret(prompt: &str) -> String {
         drop(hidden);
         eprintln!();
     }
-    line.trim().to_string()
+    // Windows PowerShell puts a byte order mark in front of what it pipes.
+    line.trim_start_matches('\u{feff}').trim().to_string()
 }
 
 /// `rcp pier login|status|logout`: the only way a Pier key reaches RCP. Runs as the user,

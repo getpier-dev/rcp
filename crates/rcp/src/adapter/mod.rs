@@ -88,7 +88,11 @@ pub const ANTIGRAVITY: Profile = Profile {
     env_prefix: "RCP_ANTIGRAVITY",
     label: "Antigravity",
     dialect: Dialect::Antigravity,
-    sandbox_help: "run the same command again with BypassSandbox and let the user approve it; they can add an allow rule for the command, with its full path, in Antigravity's permissions to stop being asked",
+    sandbox_help: if cfg!(windows) {
+        "run it with `BypassSandbox: true` and let the user approve it"
+    } else {
+        "run it with `BypassSandbox: true` and let the user approve it; to stop being asked, they can allow the program, with its full path, under Settings > Permissions"
+    },
     sandboxed: true,
 };
 
@@ -128,6 +132,10 @@ pub fn packet_text(packet: &serde_json::Value) -> String {
     let p = profile();
     let text = crate::render::render_packet(packet, Some(&p.bridge_cmd()));
     match text.strip_suffix("</rcp-memory>") {
+        // Its sandbox can't even start RCP's programs, and its own rules say to try there first.
+        Some(body) if p.dialect == Dialect::Antigravity => {
+            format!("{body}These commands can't run inside Antigravity's command sandbox. Don't try there first: for each one, {}.\n</rcp-memory>", p.sandbox_help)
+        }
         Some(body) if p.sandboxed => {
             format!("{body}{}'s command sandbox can block these commands. If one fails there, nothing was saved: {}.\n</rcp-memory>", p.label, p.sandbox_help)
         }

@@ -263,7 +263,8 @@ Lifecycle evidence the adapter observed, kept apart from what agents reported.
 The runtime itself records `packet.presented` (event and memory fingerprint) for
 every recall with `record_presentation`, and `checkpoint.appended` for every new
 checkpoint. Events of kind `turn` are counted: `sessions/get` returns
-`checkpoint_count` and `turns_since_checkpoint`, so an adapter can ask an agent to
+`checkpoint_count`, `turns_since_checkpoint` and `turns_since_nudge` (since the last
+`nudge.checkpoint` event), so an adapter can ask an agent to
 checkpoint at a natural boundary rather than relying on the user to prompt for
 it. `events/list` (`project_id` or `session_id`) returns the evidence in order.
 

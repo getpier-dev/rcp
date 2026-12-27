@@ -33,12 +33,12 @@ pub fn codex_hooks_path() -> PathBuf {
 }
 
 pub fn cursor_hooks_path() -> PathBuf {
-    home().join(".cursor/hooks.json")
+    home().join(".cursor").join("hooks.json")
 }
 
 /// Shared by Antigravity's app, CLI and IDE.
 pub fn antigravity_hooks_path() -> PathBuf {
-    home().join(".gemini/config/hooks.json")
+    home().join(".gemini").join("config").join("hooks.json")
 }
 
 /// Is this app on the machine? Cursor and Antigravity are often installed without a command.
@@ -334,10 +334,12 @@ pub fn antigravity(remove: bool) -> Result<String, String> {
     o.insert(GROUP.into(), group);
     write_json(&path, &v)?;
     Ok(format!(
-        "Antigravity: hooks added to {}. Its sandbox asks you before the model can save a checkpoint; \
-         allow command({}) in its permissions to stop being asked.",
+        "Antigravity: hooks added to {}. It asks you before the model can save a checkpoint{}",
         path.display(),
-        bin_dir().join(sys::exe("rcp-antigravity")).display()
+        // On Windows it only matches a whole command, and every checkpoint is a different one.
+        if cfg!(windows) { ".".into() } else {
+            format!("; to stop being asked, add {} as an allowed command under Settings > Permissions.", bin_dir().join("rcp-antigravity").display())
+        }
     ))
 }
 

@@ -638,16 +638,19 @@ impl Store {
         let a: P = p(params)?;
         let s = Self::need_session(&self.conn, &a.session_id)?;
         let n: i64 = self.conn.query_row("SELECT COUNT(*) FROM checkpoints WHERE session_id=?1", [&s.id], |r| r.get(0))?;
-        // Turns (events of kind "turn") recorded since this session's last checkpoint.
-        let turns: i64 = self.conn.query_row(
-            "SELECT COUNT(*) FROM events WHERE session_id=?1 AND kind='turn' AND id > COALESCE(
-               (SELECT MAX(id) FROM events WHERE session_id=?1 AND kind='checkpoint.appended'), 0)",
-            [&s.id],
-            |r| r.get(0),
-        )?;
+        // Turns (events of kind "turn") recorded since this session's last event of another kind.
+        let turns_since = |kind: &str| -> Result<i64, RpcError> {
+            Ok(self.conn.query_row(
+                "SELECT COUNT(*) FROM events WHERE session_id=?1 AND kind='turn' AND id > COALESCE(
+                   (SELECT MAX(id) FROM events WHERE session_id=?1 AND kind=?2), 0)",
+                [s.id.as_str(), kind],
+                |r| r.get(0),
+            )?)
+        };
         let mut v = session_json(&s);
         v["checkpoint_count"] = json!(n);
-        v["turns_since_checkpoint"] = json!(turns);
+        v["turns_since_checkpoint"] = json!(turns_since("checkpoint.appended")?);
+        v["turns_since_nudge"] = json!(turns_since("nudge.checkpoint")?);
         Ok(json!({"session": v}))
     }
 

@@ -2,7 +2,7 @@
 //! `additional_context` to inject and `followup_message` to go on after a stop.
 //!
 //! Three things differ from Claude Code and shape this file:
-//! * Only `sessionStart` and `postToolUse` can add context. `beforeSubmitPrompt` can't, so what
+//! * Only `sessionStart`, `postToolUse` and `postToolUseFailure` can add context. `beforeSubmitPrompt` can't, so what
 //!   a prompt or a compaction calls for is queued and goes in with the next tool result.
 //! * Nothing runs after a compaction. `preCompact` queues a full packet.
 //! * Hooks can't reach into a subagent, and `subagentStop` doesn't say which one stopped.
@@ -15,7 +15,7 @@ use crate::client::Client;
 use crate::time::Clock;
 use serde_json::{json, Value};
 
-pub const EVENTS: [&str; 6] = ["sessionStart", "beforeSubmitPrompt", "postToolUse", "preCompact", "stop", "sessionEnd"];
+pub const EVENTS: [&str; 7] = ["sessionStart", "beforeSubmitPrompt", "postToolUse", "postToolUseFailure", "preCompact", "stop", "sessionEnd"];
 
 /// After the runtime failed to answer, tool calls don't try again for this long.
 const RETRY_MS: i64 = 30_000;
@@ -35,7 +35,11 @@ pub fn hooks_json(command: &str) -> Value {
 }
 
 pub fn run(input: &Value) {
-    let event = s(input, "hook_event_name").unwrap_or("");
+    // A tool that failed brings its result to the model like any other.
+    let event = match s(input, "hook_event_name").unwrap_or("") {
+        "postToolUseFailure" => "postToolUse",
+        e => e,
+    };
     let out = s(input, "conversation_id").or_else(|| s(input, "session_id")).map(|id| handle(event, id, input)).unwrap_or_default();
     let text = out.text();
     print(&match event {

@@ -189,7 +189,11 @@ fn usage_line(u: &usage::Usage, sid: &str) -> String {
 }
 
 fn turns_since_checkpoint(c: &mut Client, sid: &str) -> i64 {
-    c.call("sessions/get", json!({"session_id": sid})).ok().and_then(|g| g["session"]["turns_since_checkpoint"].as_i64()).unwrap_or(0)
+    turns_since(c, sid, "checkpoint").unwrap_or(0)
+}
+
+fn turns_since(c: &mut Client, sid: &str, what: &str) -> Option<i64> {
+    c.call("sessions/get", json!({"session_id": sid})).ok()?["session"][format!("turns_since_{what}")].as_i64()
 }
 
 // A timed-out call can still send its reply. Never read that reply as the
@@ -383,7 +387,8 @@ fn handle(c: &mut Client, event: &str, input: &Value, out: &mut Out) -> Res {
             }
             if every > 0 && !active {
                 let turns = turns_since_checkpoint(c, sid);
-                if turns >= every {
+                // The model may have said that nothing changed; asking after every reply costs a reply each.
+                if turns >= every && turns_since(c, sid, "nudge").is_none_or(|n| n >= every) {
                     record(c, Some(sid), "nudge.checkpoint", false, json!({"at": "Stop", "turns_since_checkpoint": turns}));
                     out.block(&format!(
                         "RCP: {turns} turns since this session last saved a checkpoint. If the work state changed, run `{} checkpoint --session {sid} ...` with what you actually know (goal, decisions with why, tried with why ruled out, verified, unverified, next); if nothing changed, just stop.",

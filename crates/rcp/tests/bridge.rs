@@ -98,6 +98,27 @@ fn an_outage_that_cannot_be_recorded_is_not_replayed_forever() {
 }
 
 #[test]
+fn a_key_piped_by_windows_powershell_is_accepted() {
+    use std::io::{Read, Write};
+    let h = H::new();
+    let l = std::net::TcpListener::bind("127.0.0.1:0").unwrap();
+    let url = format!("http://{}", l.local_addr().unwrap());
+    let pier = std::thread::spawn(move || {
+        let (mut s, _) = l.accept().unwrap();
+        let mut buf = [0u8; 4096];
+        let n = s.read(&mut buf).unwrap();
+        s.write_all(b"HTTP/1.1 401 Unauthorized\r\nContent-Length: 2\r\nConnection: close\r\n\r\n{}").unwrap();
+        String::from_utf8_lossy(&buf[..n]).to_string()
+    });
+    let mut p = std::process::Command::new(CLI).args(["pier", "login", "--url", &url]).env("RCP_HOME", &h.home)
+        .stdin(std::process::Stdio::piped()).stderr(std::process::Stdio::piped()).spawn().unwrap();
+    p.stdin.take().unwrap().write_all("\u{feff}pier_test\r\n".as_bytes()).unwrap();
+    let err = String::from_utf8_lossy(&p.wait_with_output().unwrap().stderr).to_string();
+    assert!(!err.contains("doesn't look like"), "{err}");
+    assert!(pier.join().unwrap().contains("Bearer pier_test\r\n"));
+}
+
+#[test]
 fn words_that_lost_their_quotes_are_refused() {
     let (h, ws, sid) = bound();
     let (ok, out) = h.bridge_cmd(HOOK, &ws, &["checkpoint", "--session", &sid, "--goal", "fix", "the", "parser"]);

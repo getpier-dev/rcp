@@ -69,7 +69,7 @@ fn rules_come_at_the_start_and_right_after_a_compaction() {
     h.remember(&pid, &m, json!({}));
     let mut c = Chat::new(&h, &ws, "ec33ebf9");
     let first = c.say("fix the bug").expect("packet");
-    assert!(first.contains(&m) && first.contains("event=\"session.start\"") && first.contains("BypassSandbox"), "{first}");
+    assert!(first.contains(&m) && first.contains("event=\"session.start\"") && first.contains("Don't try there first") && first.contains("BypassSandbox: true"), "{first}");
     let sid = sid_of(&first);
     assert_eq!(c.call(), None, "once, not on every model call");
     c.log("CHECKPOINT");
