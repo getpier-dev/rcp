@@ -134,6 +134,7 @@ Needs 64-bit Windows 10 (1803) or newer. These parts differ:
   `RCP_CLAUDE_NUDGE_TURNS` and the like as environment variables. A folder with a space in its
   name is written in its short form (`JANEDO~1`). On a drive without short names, install to a
   folder without spaces (`$env:RCP_INSTALL_DIR`).
+- Open a new terminal after installing, so it finds `rcp`.
 - Type the Pier key in PowerShell or Windows Terminal. Some Git Bash windows can't hide it.
 - RCP inside WSL is a separate Linux install with its own memory.
 
@@ -174,10 +175,11 @@ reads the same state as a separate client.
 | Claude Code | 2.1.337 | ✅ hooks | ✅ shell bridge | ✅ scoped, own identity | ✅ `SessionStart(compact)` | ✅ `StopFailure` + opt-in status line |
 | Codex CLI | 0.167.0 | ✅ hooks | ✅ with the printed sandbox profile | ✅ scoped, own identity | ✅ auto-compaction | ✅ rollout `rate_limits` |
 | Cursor (preview) | not yet run live | hooks, from Cursor's docs | shell bridge, outside the sandbox | ➖ no hook reaches them | with the next tool result | ➖ not exposed |
-| Antigravity (preview) | 2.43.1 (hooks run live; restore after a compaction only replayed from its logs) | hooks | shell bridge, outside the sandbox | scoped, own identity | before the next model call | ➖ not exposed |
+| Antigravity (preview) | 2.43.1 on macOS (rules, saving, restore in a new chat and the reminder run live; restore after a compaction only replayed from its logs) | hooks | shell bridge, outside the sandbox | scoped, own identity | before the next model call | ➖ not exposed |
 
-Support is claimed only for the versions tested. A preview adapter passes its tests,
-but part of it hasn't been confirmed in the running app yet; the table says which. Each client's boundary is
+Support is claimed only for the versions tested. On Windows, CI installs RCP and runs its hooks,
+saving, restore and sync on a real machine, but no agent app has been run there yet. A preview
+adapter passes its tests, but part of it hasn't been confirmed in the running app yet; the table says which. Each client's boundary is
 documented below; please [open an issue](https://github.com/getpier-dev/rcp/issues/new/choose)
 to request another client.
 
@@ -234,7 +236,8 @@ sandbox permission profile. It never trusts hooks for you.
   and no allowed domains. Without the proxy, `network.enabled = true` would also
   open the internet (measured: `curl` returns 200 instead of a DNS failure). With
   the proxy, `curl` gets a 403 and the socket works. `sandbox_mode` or
-  `--sandbox` override this profile.
+  `--sandbox` override this profile. On Windows there is no such profile: the packet tells the
+  model to run the command again outside the sandbox, which you approve.
 
 ### Cursor
 
@@ -246,7 +249,7 @@ sandbox permission profile. It never trusts hooks for you.
 | `beforeSubmitPrompt` | record the turn. This hook can't add context, so a changed rule or a `handoff` is queued |
 | `postToolUse`, `postToolUseFailure` | inject what is queued. With nothing queued it returns without asking `rcpd` |
 | `preCompact` | record it and queue a full packet |
-| `stop` | flush the opt-in sink; ask once for a checkpoint after N turns (`RCP_CURSOR_NUDGE_TURNS`), or show the commitments of a handoff that used no tool, as `followup_message` |
+| `stop` | flush the opt-in sink; ask once for a checkpoint after N turns (`RCP_CURSOR_NUDGE_TURNS`), and again after N more, or show the commitments of a handoff that used no tool, as `followup_message` |
 
 **Boundaries:**
 
@@ -270,7 +273,7 @@ app, its CLI and its IDE share; `rcp-antigravity settings` only prints it.
 | Antigravity hook | RCP action |
 |---|---|
 | `PreInvocation` (before every model call) | first call: register the chat (its `conversationId`) and inject the packet with `injectSteps`. New prompt: record the turn, inject only changes, or everything on `handoff`. After a compaction: inject the full packet. Otherwise return without asking `rcpd` |
-| `Stop` | flush the opt-in sink; ask once for a checkpoint after N turns (`RCP_ANTIGRAVITY_NUDGE_TURNS`) with `decision: continue`; record a turn that ended in an error |
+| `Stop` | flush the opt-in sink; ask once for a checkpoint after N turns (`RCP_ANTIGRAVITY_NUDGE_TURNS`), and again after N more, with `decision: continue`; record a turn that ended in an error |
 
 **Boundaries:**
 
