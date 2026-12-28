@@ -280,6 +280,7 @@ pub fn pier_body(checkpoint_id: &str, target: &Target, cp: &Value) -> Value {
             })
             .collect()
     };
+    let recovered = &cp["recovered"];
     let next: Vec<String> = items(&cp["next"]).iter().map(|x| txt(x)).filter(|s| !s.is_empty()).collect();
     json!({
         "project": target.project,
@@ -287,8 +288,9 @@ pub fn pier_body(checkpoint_id: &str, target: &Target, cp: &Value) -> Value {
         "session": format!("rcp-{}", cp["session_id"].as_str().unwrap_or_default().trim_start_matches("ses_")),
         "seq": cp["revision"].as_i64().unwrap_or(1),
         "hash": content_hash(checkpoint_id, cp),
-        "reason": "work",
-        "client_at": cp["created_at"],
+        "reason": recovered["reason"].as_str().unwrap_or("work"),
+        // When the work happened, not when it was found.
+        "client_at": recovered.get("through").unwrap_or(&cp["created_at"]),
         "data": {
             "task": cp["goal"],
             "decisions": said(&decisions, "why", "why"),
@@ -297,6 +299,7 @@ pub fn pier_body(checkpoint_id: &str, target: &Target, cp: &Value) -> Value {
             "unverified": items(&cp["unverified"]).iter().map(|x| txt(x)).filter(|s| !s.is_empty()).collect::<Vec<_>>(),
             "next": next.first(),
             "remaining": next.iter().skip(1).collect::<Vec<_>>(),
+            "files": recovered.get("files").cloned().unwrap_or_else(|| json!([])),
             "rcp": {"checkpoint_id": checkpoint_id, "revision": cp["revision"], "decisions": decisions, "tried": tried},
         },
     })

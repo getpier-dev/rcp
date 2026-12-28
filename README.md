@@ -199,7 +199,8 @@ yourself.
 | `SubagentStart` | link the child under the parent (`agent_id`, `agent_type`), recall for `subagent.start`, inject into the child |
 | `SubagentStop` | record the observed stop. A child with no checkpoint is asked once to record one; if it still has none, that becomes a gap for the parent |
 | `Stop` | flush the opt-in sink; after N turns without a checkpoint (`RCP_CLAUDE_NUDGE_TURNS`, default 3, 0 = off), ask once to checkpoint, and again after N more |
-| `PreCompact`, `PostCompact`, `SessionEnd` | record lifecycle evidence only |
+| `PreCompact`, `PostCompact` | record lifecycle evidence only |
+| `SessionEnd`, `StopFailure` | record the evidence, then [recover](#work-that-was-never-saved) what the session changed and didn't save |
 | runtime unreachable | the event is spooled to `$RCP_HOME/spool` and the model is told memory was not restored. On reconnect the spool is replayed as `adapter_unavailable` gaps |
 
 Codex uses the same mapping through `rcp-codex`, recording evidence as
@@ -336,6 +337,39 @@ What the adapter does:
   gaps. So does any later session that inherits that session's checkpoint, in
   Claude Code or Codex. RCP never claims the lost work was saved.
 
+## Work that was never saved
+
+A limit, a crash or a closed window can stop an agent before it checkpoints. Claude Code and
+Codex keep a log of each session on your computer, and RCP reads the end of it to leave the
+next agent the facts:
+
+* the project files its edit tools changed,
+* the last commands it ran, and which failed. One whose result nobody saw says so: run in the
+  background, never allowed to run, or in a line like `npm test | tail` that works either way,
+* what it was in the middle of, when the log shows no result for it.
+
+They become a checkpoint marked `recovered`. The next session in the project gets it under
+"Work that was never saved", beside the last real checkpoint and never in place of it, until an
+agent saves again. It says that it was found automatically and isn't verified.
+
+**What it leaves out.** Your messages, the agent's replies, command output, code and the log's
+path are never copied. Of a command only the tool and its subcommand are kept (`npm run build`,
+`git push`), and only for well-known tools, because arguments can hold keys. With Pier sync on,
+Pier gets the same facts and nothing more. File names are part of them.
+
+**What it can't know.** Why something was done, whether it works, and files changed by shell
+commands or subagents. A session that ended normally having edited nothing with its edit tools
+isn't recovered. Only the last 24 MB of a log is read; when that doesn't reach back to the last
+save, the checkpoint says so.
+
+**When it runs.** When a Claude Code turn dies on an error, when a Claude Code session ends, and
+when any session starts in the project: that one looks at sessions of the last seven days whose
+log has been quiet for ten minutes, or, for Codex, ended on a limit. Cursor and Antigravity
+sessions receive recovered work but their own isn't recovered yet.
+
+Turn it off with `RCP_CLAUDE_RECOVER=0` and `RCP_CODEX_RECOVER=0`. The path of that session's log
+isn't recorded either, so no other session can read it.
+
 ## Security model
 
 - Only processes running as your uid can connect (socket `0600`, `0700` directory,
@@ -391,7 +425,7 @@ They make real model calls and print PASS/FAIL per check with paths to the evide
 crates/rcp/            runtime library + binaries
   src/store.rs           SQLite implementation of every method (private layout)
   src/server.rs          socket server, roles, peer-uid check
-  src/adapter/           shared lifecycle adapter (hooks, bridge, usage limits)
+  src/adapter/           shared lifecycle adapter (hooks, bridge, usage limits, recovery)
   src/sys/               what differs between Unix and Windows
   src/bin/rcpd.rs        the runtime (foreground)
   src/bin/rcpw.rs        keeps rcpd running on Windows

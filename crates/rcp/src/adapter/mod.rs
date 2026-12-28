@@ -10,6 +10,7 @@ pub mod antigravity;
 pub mod bridge;
 pub mod cursor;
 pub mod hook;
+mod recover;
 mod state;
 pub mod usage;
 

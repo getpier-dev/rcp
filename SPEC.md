@@ -128,7 +128,7 @@ Errors use JSON-RPC codes; `error.data.kind` names the RCP error:
 Paths are absolute, as the runtime does not share a client's working folder. `projects/bind`
 refuses a relative one and `projects/resolve` finds no project for it.
 
-### sessions/register, sessions/linkChild, sessions/get, sessions/lookup, handoffs/create
+### sessions/register, sessions/linkChild, sessions/get, sessions/lookup, sessions/unsaved, handoffs/create
 
 ```json
 → {"method":"sessions/register","params":{"client":"claude-code","external_id":"<claude session_id>","cwd":"/Users/me/src/app"}}
@@ -146,6 +146,23 @@ refuses a relative one and `projects/resolve` finds no project for it.
 `sessions/register` with `handoff_ref` links the new session as a child of the
 referring session (single use, expires). An invalid reference registers the
 session without lineage and adds a `handoff_ref_rejected` note.
+
+`sessions/unsaved` (when discovery advertises `recovery: true`) tells an adapter whose work to look
+for in an app's own log. With `session_id` it answers for that session. With `project_id` it lists up
+to 40 top-level sessions, except `except`, that had a `turn` naming a log in the last seven days:
+
+```json
+→ {"method":"sessions/unsaved","params":{"project_id":"prj_9f…","except":"ses_1a…"}}
+← {"result":{"sessions":[{"session_id":"ses_7c…","client":"codex","log":"/Users/me/.codex/sessions/…","roots":["/Users/me/src/app"],
+     "created_at":"2026-12-19T09:00:00Z","saved_at":"2026-12-19T10:00:00Z","saved_checks":true,
+     "recovered_through":null,"looked_bytes":null}]}}
+```
+
+`looked_bytes` is the log's size when an adapter last read it (`recover.looked`): one that hasn't
+grown has nothing new. Work from before `created_at` isn't the session's own, because a session
+branched off another starts with a copy of its log.
+
+`log` is the last `detail.log` a `turn` event carried. It is local evidence and never goes to a sink.
 
 ### memory/propose, memory/confirm (user), memory/reject (user), memory/revoke (user)
 
@@ -206,7 +223,7 @@ commitments were shown (evidence) and remembers what this session was given.
 ```
 
 Order and budget: applicable instructions first, then the chosen checkpoint, then
-eligible commitments. Anything that does not fit is listed in `references` by id
+recovered work, then eligible commitments. Anything that does not fit is listed in `references` by id
 and `complete` is `false`. Nothing is dropped silently.
 
 `mode: "delta"` answers `{"unchanged": true, "packet": null}` when the set of
@@ -237,6 +254,21 @@ with different content it fails with `idempotency_mismatch`. `revision` is assig
 per session. The session must be bound. `sync.pier` is `"not_queued"` (sync off),
 or `{"status":"pending"|"confirmed","receipt":…}`. Saved locally, pending and
 confirmed by the sink are reported separately.
+
+A checkpoint with `recovered` was written by an adapter, not an agent: it holds what the app's log
+showed after the session's last save. `through` is the time of the last log entry it covers, `files`
+the project files edit tools changed (at most 100), `reason` is `stop-failure`, `session-end` or `work`.
+Its entries are `runtime_observed`.
+
+```json
+"recovered": {"through":"2026-12-19T11:20:00Z","files":["src/cli.rs"],"reason":"stop-failure"}
+```
+
+An adapter MUST NOT copy messages, command output, command arguments or file contents into it. The
+runtime records `checkpoint.recovered` instead of `checkpoint.appended`, so `turns_since_checkpoint`
+keeps counting. A recovered checkpoint is never chosen as a packet's `checkpoint`; a top-level session
+gets those saved after it in `packet.recovered`, one per session and at most three. A sink that keeps one state
+per session gets it on top of the session's last saved checkpoint.
 
 ### commitments/resolve
 
@@ -336,7 +368,7 @@ URL) over HTTPS:
 
 Adapters record lifecycle evidence with `events/record`. Kinds this implementation uses:
 `<cli>.SessionStart|PreCompact|PostCompact|SessionEnd|Notification`, `turn`, `nudge.checkpoint`,
-`usage.warning` (detail `usage`), and two gap kinds:
+`usage.warning` (detail `usage`), `recover.looked` (a log was read: detail `bytes`, `found`), and two gap kinds:
 
 * `limit.hit`: a usage limit stopped, or may have stopped, a turn. Detail: `summary`, `error`, `usage`
   (`windows[] {name, used_percent, resets_at}`, `reached`), `turns_since_checkpoint`, and `observed_by`

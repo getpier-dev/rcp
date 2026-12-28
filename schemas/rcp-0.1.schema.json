@@ -82,7 +82,17 @@
         "tried": {"type": ["array", "null"], "items": {"allOf": [{"$ref": "#/$defs/entry"}, {"properties": {"why_ruled_out": {"type": ["string", "null"]}}}]}},
         "verified": {"type": ["array", "null"], "items": {"$ref": "#/$defs/entry"}},
         "unverified": {"type": ["array", "null"], "items": {"$ref": "#/$defs/entry"}},
-        "next": {"type": ["array", "null"], "items": {"$ref": "#/$defs/entry"}}
+        "next": {"type": ["array", "null"], "items": {"$ref": "#/$defs/entry"}},
+        "recovered": {
+          "type": "object",
+          "description": "present when an adapter found this in the app's log; no agent wrote it",
+          "required": ["through"],
+          "properties": {
+            "through": {"$ref": "#/$defs/time"},
+            "files": {"type": "array", "maxItems": 100, "items": {"type": "string", "minLength": 1}},
+            "reason": {"enum": ["stop-failure", "session-end", "work"]}
+          }
+        }
       }
     },
     "checkpointAppend": {
@@ -131,8 +141,9 @@
         "instructions": {"type": "array", "items": {"type": "object", "required": ["id", "revision", "text", "scope"]}},
         "commitments": {"type": "array", "items": {"type": "object", "required": ["id", "revision", "text", "trigger", "status", "times_presented_before"]}},
         "checkpoint": {"oneOf": [{"type": "null"}, {"$ref": "#/$defs/checkpoint"}]},
+        "recovered": {"type": "array", "maxItems": 3, "items": {"$ref": "#/$defs/checkpoint"}, "description": "work agents never saved, found in their app's log since that checkpoint; not verified"},
         "references": {"type": "array", "items": {"type": "object", "required": ["type", "id", "reason"],
-          "properties": {"type": {"enum": ["instruction", "commitment", "checkpoint"]}, "reason": {"const": "over_budget"}}}},
+          "properties": {"type": {"enum": ["instruction", "commitment", "checkpoint", "recovered_work"]}, "reason": {"const": "over_budget"}}}},
         "withdrawn": {"type": "array", "items": {"type": "object", "required": ["id", "revision", "now"],
           "properties": {"now": {"enum": ["revoked", "revised", "no_longer_applicable"]}}}},
         "deferred_commitments": {"type": "integer"},

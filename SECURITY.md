@@ -24,6 +24,9 @@ RCP is a single-user local runtime. What it does and does not protect:
   protocol separates authority but cannot enforce it against a hostile local
   process.
 * Nothing leaves the machine unless you turn sync on for a project.
+* To recover unsaved work, the Claude Code and Codex adapters read the end of the session log
+  the app already keeps. File names inside the project and the names of well-known commands are
+  kept. Messages, output, code, command arguments and the log's path are not.
 
 Reports that break these properties (for example, a bridge-role client creating
 authority, a cross-uid connection, or data sent with sync off) are in scope.
