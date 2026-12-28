@@ -4,7 +4,7 @@
 //! missing runtime never blocks the user's session. When the runtime is
 //! unreachable the event is spooled locally and replayed later as a gap.
 
-use super::{antigravity, connect, cursor, packet_text, profile, usage, Dialect};
+use super::{antigravity, connect, cursor, packet_text, profile, recover, usage, Dialect};
 use crate::client::{default_home, Client, ClientError};
 use crate::time::{fmt_time, Clock};
 use serde_json::{json, Value};
@@ -138,7 +138,7 @@ pub(super) fn session_for(c: &mut Client, input: &Value) -> Result<Option<Value>
     Ok(Some(r["session"].clone()))
 }
 
-fn record(c: &mut Client, session_id: Option<&str>, kind: &str, gap: bool, detail: Value) {
+pub(super) fn record(c: &mut Client, session_id: Option<&str>, kind: &str, gap: bool, detail: Value) {
     let _ = c.call("events/record", json!({"session_id": session_id, "client": profile().client, "kind": kind, "gap": gap, "detail": detail}));
 }
 
@@ -209,7 +209,11 @@ fn best_effort_sync(c: &mut Client, method: &str, project_id: &str) -> Res {
 pub(super) fn turn_seen(c: &mut Client, input: &Value) -> Result<Option<(Value, &'static str)>, Box<dyn std::error::Error>> {
     let Some(sess) = session_for(c, input)?.filter(|x| x["bound"].as_bool().unwrap_or(false)) else { return Ok(None) };
     let ev = prompt_event(s(input, "prompt").unwrap_or(""));
-    record(c, sess["id"].as_str(), "turn", false, json!({"event": ev}));
+    let mut d = json!({"event": ev});
+    if let Some(log) = recover::log_of(input) {
+        d["log"] = json!(log);
+    }
+    record(c, sess["id"].as_str(), "turn", false, d);
     Ok(Some((sess, ev)))
 }
 
@@ -276,6 +280,10 @@ fn handle(c: &mut Client, event: &str, input: &Value, out: &mut Out) -> Res {
             // Projects with Pier sync on: refresh Pier's shared state first, so work done on another
             // machine shows up. Best effort; a slow or absent Pier never blocks the session.
             if let Some(pid) = sess["project_id"].as_str() {
+                // Work another session never saved, so this one can pick it up.
+                if source != "compact" && recover::others(c, sid, pid) {
+                    best_effort_sync(c, "sync/flush", pid)?;
+                }
                 best_effort_sync(c, "sync/pull", pid)?;
             }
             let r = c.call("context/recall", json!({"session_id": sid, "event": ev, "record_presentation": true}))?;
@@ -359,6 +367,11 @@ fn handle(c: &mut Client, event: &str, input: &Value, out: &mut Out) -> Res {
                     d["compact_summary_chars"] = json!(sum.len());
                 }
                 record(c, sess["id"].as_str(), &profile().kind(event), false, d);
+                if let ("SessionEnd", Some(sid), Some(pid)) = (event, sess["id"].as_str(), sess["project_id"].as_str()) {
+                    if recover::own(c, sid, input, recover::Why::Ended) {
+                        best_effort_sync(c, "sync/flush", pid)?;
+                    }
+                }
             }
         }
         "Stop" => {
@@ -408,17 +421,19 @@ fn handle(c: &mut Client, event: &str, input: &Value, out: &mut Out) -> Res {
             let limit = matches!(err, "rate_limit" | "billing_error");
             let turns = turns_since_checkpoint(c, sid);
             let u = usage::for_hook(profile().client, input, Clock::System.now_ms());
+            let found = recover::own(c, sid, input, recover::Why::Failed(err));
             let mut summary = format!(
-                "a {} turn ended on `{err}`{} with {turns} turn(s) since the last checkpoint; what was not checkpointed is unrecorded, so check the working tree before continuing.",
+                "a {} turn ended on `{err}`{} with {turns} turn(s) since the last checkpoint; {}, so check the working tree before continuing.",
                 profile().label,
-                s(input, "error_details").map(|d| format!(" ({})", d.chars().take(120).collect::<String>())).unwrap_or_default()
+                s(input, "error_details").map(|d| format!(" ({})", d.chars().take(120).collect::<String>())).unwrap_or_default(),
+                if found { "the files and commands were recovered from its log, the reasons were not" } else { "what was not checkpointed is unrecorded" }
             );
             if let Some(u) = &u {
                 summary.push_str(&format!(" Usage: {}.", u.describe()));
             }
             record(c, Some(sid), if limit { "limit.hit" } else { "turn_failed" }, true, json!({
                 "summary": summary, "error": err, "error_details": s(input, "error_details"),
-                "turns_since_checkpoint": turns, "usage": u.map(|u| u.to_json()), "observed_by": "StopFailure",
+                "turns_since_checkpoint": turns, "recovered": found, "usage": u.map(|u| u.to_json()), "observed_by": "StopFailure",
             }));
             // A limit stopped the turn: still deliver whatever is queued for Pier.
             if let Some(pid) = sess["project_id"].as_str() {

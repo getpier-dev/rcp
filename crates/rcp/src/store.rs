@@ -115,7 +115,28 @@ struct CheckpointPayload {
     verified: Option<Vec<Item>>,
     unverified: Option<Vec<Item>>,
     next: Option<Vec<Item>>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    recovered: Option<Recovered>,
 }
+
+/// Marks a checkpoint that no agent wrote: an adapter found this work in the app's own log.
+#[derive(Serialize, Deserialize, Clone, Debug, PartialEq)]
+struct Recovered {
+    /// Time of the last log entry it covers.
+    through: String,
+    /// Project files the session's edit tools changed, latest first.
+    #[serde(default)]
+    files: Vec<String>,
+    /// How the session stopped: `stop-failure`, `session-end` or `work` (no sign of an end).
+    #[serde(default)]
+    reason: Option<String>,
+}
+/// SQL for "an agent or the user wrote this one".
+const WRITTEN: &str = "json_extract(c.payload_json,'$.recovered') IS NULL";
+/// Older unsaved work than this is history, not something to pick up.
+const RECOVER_WITHIN_MS: i64 = 7 * 86_400_000;
+/// Recovered sessions shown in one packet.
+const RECOVERED_SHOWN: usize = 3;
 
 #[derive(Clone, Debug)]
 struct Session {
@@ -328,6 +349,7 @@ impl Store {
             "sessions/linkChild" => self.sessions_link_child(params),
             "sessions/get" => self.sessions_get(params),
             "sessions/lookup" => self.sessions_lookup(params),
+            "sessions/unsaved" => self.sessions_unsaved(params),
             "handoffs/create" => self.handoffs_create(params),
             "memory/propose" => self.memory_propose(params, role),
             "memory/confirm" => self.memory_confirm(params, role),
@@ -364,6 +386,7 @@ impl Store {
                 "clock": true,
                 "delta_recall": true,
                 "handoff_refs": true,
+                "recovery": true,
                 "roles": ["bridge", "user"],
                 "sinks": {"pier": self.sink_kind()},
                 "fake_clock": self.clock.is_fake(),
@@ -662,6 +685,79 @@ impl Store {
         }
         let a: P = p(params)?;
         Ok(json!({"session": Self::lookup_session(&self.conn, &a.client, &a.external_id)?.as_ref().map(session_json)}))
+    }
+
+    /// Sessions whose work an adapter should look for in their app's log: the one named, or the
+    /// project's top-level sessions with a recent turn (`except` leaves out the one asking). A
+    /// log's path comes from the turn that recorded it, `looked_bytes` from who last read it.
+    fn sessions_unsaved(&mut self, params: Value) -> R {
+        #[derive(Deserialize)]
+        struct P {
+            session_id: Option<String>,
+            project_id: Option<String>,
+            except: Option<String>,
+        }
+        let a: P = p(params)?;
+        let c = &self.conn;
+        let ids: Vec<String> = match (&a.session_id, &a.project_id) {
+            (Some(sid), _) => vec![Self::need_session(c, sid)?.id],
+            (None, Some(pid)) => {
+                let mut st = c.prepare_cached(
+                    "SELECT s.id FROM sessions s JOIN events t ON t.session_id=s.id AND t.kind='turn'
+                     WHERE s.project_id=?1 AND s.parent_id IS NULL AND s.id IS NOT ?2 AND t.recorded_at >= ?3
+                       AND json_extract(t.detail_json,'$.log') IS NOT NULL
+                     GROUP BY s.id ORDER BY MAX(t.id) DESC LIMIT 40",
+                )?;
+                let since = self.clock.now_ms() - RECOVER_WITHIN_MS;
+                let v = st.query_map(params![pid, a.except, since], |r| r.get(0))?.collect::<Result<_, _>>()?;
+                v
+            }
+            _ => return Err(RpcError::invalid_params("session_id or project_id is required")),
+        };
+        let mut out = vec![];
+        for id in ids {
+            let s = Self::need_session(c, &id)?;
+            let Some(pid) = &s.project_id else { continue };
+            let log: Option<String> = c
+                .query_row(
+                    "SELECT json_extract(detail_json,'$.log') FROM events WHERE session_id=?1 AND kind='turn' AND json_extract(detail_json,'$.log') IS NOT NULL
+                     ORDER BY id DESC LIMIT 1",
+                    [&id],
+                    |r| r.get(0),
+                )
+                .optional()?;
+            let looked: Option<i64> = c
+                .query_row(
+                    "SELECT json_extract(detail_json,'$.bytes') FROM events WHERE session_id=?1 AND kind='recover.looked' ORDER BY id DESC LIMIT 1",
+                    [&id],
+                    |r| r.get(0),
+                )
+                .optional()?
+                .flatten();
+            let saved = Self::latest_checkpoint_for_session(c, &id)?.map(|cid| Self::checkpoint_json(c, &cid)).transpose()?.flatten();
+            let through: Option<String> = c
+                .query_row(
+                    "SELECT json_extract(payload_json,'$.recovered.through') FROM checkpoints
+                     WHERE session_id=?1 AND json_extract(payload_json,'$.recovered') IS NOT NULL ORDER BY revision DESC LIMIT 1",
+                    [&id],
+                    |r| r.get(0),
+                )
+                .optional()?;
+            let mut roots: Vec<String> = {
+                let mut st = c.prepare_cached("SELECT path FROM bindings WHERE project_id=?1 ORDER BY path")?;
+                let v = st.query_map([pid], |r| r.get(0))?.collect::<Result<_, _>>()?;
+                v
+            };
+            roots.extend(s.cwd.clone().filter(|w| !roots.contains(w)));
+            out.push(json!({
+                "session_id": id, "client": s.client, "log": log, "roots": roots,
+                "created_at": fmt_time(s.created_at), "looked_bytes": looked,
+                "saved_at": saved.as_ref().map(|v| v["created_at"].clone()),
+                "saved_checks": saved.as_ref().is_some_and(|v| v["verified"].as_array().is_some_and(|x| !x.is_empty())),
+                "recovered_through": through,
+            }));
+        }
+        Ok(json!({"sessions": out}))
     }
 
     fn handoffs_create(&mut self, params: Value) -> R {
@@ -1037,10 +1133,11 @@ impl Store {
         Ok(Some(v))
     }
 
+    /// The latest one written for the session. Recovered work is shown beside it, never instead.
     fn latest_checkpoint_for_session(c: &Connection, sid: &str) -> Result<Option<String>, RpcError> {
         Ok(c
             .query_row(
-                "SELECT id FROM checkpoints WHERE session_id=?1 ORDER BY revision DESC LIMIT 1",
+                &format!("SELECT c.id FROM checkpoints c WHERE c.session_id=?1 AND {WRITTEN} ORDER BY c.revision DESC LIMIT 1"),
                 [sid],
                 |r| r.get(0),
             )
@@ -1070,8 +1167,10 @@ impl Store {
             if let Some(pid) = &s.project_id {
                 let id: Option<String> = c
                     .query_row(
-                        "SELECT c.id FROM checkpoints c JOIN sessions s ON s.id=c.session_id
-                         WHERE c.project_id=?1 AND s.parent_id IS NULL ORDER BY c.created_at DESC, c.rowid DESC LIMIT 1",
+                        &format!(
+                            "SELECT c.id FROM checkpoints c JOIN sessions s ON s.id=c.session_id
+                             WHERE c.project_id=?1 AND s.parent_id IS NULL AND {WRITTEN} ORDER BY c.created_at DESC, c.rowid DESC LIMIT 1"
+                        ),
                         [pid],
                         |r| r.get(0),
                     )
@@ -1080,6 +1179,57 @@ impl Store {
             }
         }
         Ok(None)
+    }
+
+    /// Recovered work saved since the checkpoint a top-level session is shown: its own when that
+    /// checkpoint is its own, else every session's. One entry per session, latest first.
+    fn recovered_since(c: &Connection, s: &Session, picked: Option<&(String, &'static str)>) -> Result<Vec<Value>, RpcError> {
+        let Some(pid) = s.project_id.as_ref().filter(|_| s.parent_id.is_none()) else { return Ok(vec![]) };
+        let own = picked.is_some_and(|(_, origin)| *origin == "own");
+        let ids: Vec<String> = {
+            let mut st = c.prepare_cached(
+                "SELECT c.id FROM checkpoints c JOIN sessions s ON s.id=c.session_id
+                 WHERE c.project_id=?1 AND s.parent_id IS NULL AND (?2 IS NULL OR c.session_id=?2)
+                   AND c.rowid > COALESCE((SELECT rowid FROM checkpoints WHERE id=?3), 0)
+                   AND json_extract(c.payload_json,'$.recovered') IS NOT NULL
+                   AND c.revision = (SELECT MAX(revision) FROM checkpoints WHERE session_id=c.session_id)
+                 ORDER BY c.rowid DESC LIMIT ?4",
+            )?;
+            let v = st
+                .query_map(params![pid, own.then_some(&s.id), picked.map(|(id, _)| id), RECOVERED_SHOWN as i64], |r| r.get(0))?
+                .collect::<Result<_, _>>()?;
+            v
+        };
+        let mut out = vec![];
+        for id in ids {
+            out.extend(Self::checkpoint_json(c, &id)?);
+        }
+        Ok(out)
+    }
+
+    /// Pier keeps one row per session, so recovered work goes there on top of what the session
+    /// had last saved. Everything keeps its own source.
+    fn on_top_of_saved(c: &Connection, mut cp: Value) -> Result<Value, RpcError> {
+        if !cp["recovered"].is_object() {
+            return Ok(cp);
+        }
+        let id: Option<String> = c
+            .query_row(
+                &format!("SELECT c.id FROM checkpoints c WHERE c.session_id=?1 AND c.revision<?2 AND {WRITTEN} ORDER BY c.revision DESC LIMIT 1"),
+                params![cp["session_id"].as_str(), cp["revision"].as_i64()],
+                |r| r.get(0),
+            )
+            .optional()?;
+        let Some(saved) = id.map(|i| Self::checkpoint_json(c, &i)).transpose()?.flatten() else { return Ok(cp) };
+        for k in ["goal", "decisions", "tried", "verified"] {
+            cp[k] = saved[k].clone();
+        }
+        for k in ["unverified", "next"] {
+            let mut all = cp[k].as_array().cloned().unwrap_or_default();
+            all.extend(saved[k].as_array().cloned().unwrap_or_default());
+            cp[k] = json!(all);
+        }
+        Ok(cp)
     }
 
     fn context_recall(&mut self, params: Value) -> R {
@@ -1200,7 +1350,9 @@ impl Store {
         // Session whose checkpoint is inherited, and when it was written: that session's
         // later gaps (e.g. a usage limit that cut it off) travel with the checkpoint.
         let mut inherited: Option<(String, i64)> = None;
-        if let Some((cid, origin)) = Self::pick_checkpoint(&tx, &s)? {
+        let picked = Self::pick_checkpoint(&tx, &s)?;
+        let found = Self::recovered_since(&tx, &s, picked.as_ref())?;
+        if let Some((cid, origin)) = picked {
             if let Some(mut cv) = Self::checkpoint_json(&tx, &cid)? {
                 if let (Some(csid), Some(at)) = (cv["session_id"].as_str(), cv["created_at"].as_str().and_then(crate::time::parse_time)) {
                     if csid != s.id {
@@ -1233,6 +1385,17 @@ impl Store {
             }
         } else {
             gaps.push(json!({"kind": "no_checkpoint", "detail": "no checkpoint has been recorded for this session or its lineage"}));
+        }
+        let mut recovered = vec![];
+        for r in found {
+            let cost = serde_json::to_string(&r)?.chars().count();
+            if used + cost <= budget {
+                used += cost;
+                recovered.push(r);
+            } else {
+                complete = false;
+                references.push(json!({"type": "recovered_work", "id": r["id"], "reason": "over_budget"}));
+            }
         }
         let mut com_out = vec![];
         for m in &eligible {
@@ -1319,7 +1482,7 @@ impl Store {
         tx.commit()?;
         Ok(json!({"unchanged": false, "packet": {
             "session": session_json(&s), "event": a.event, "bound": true, "project_id": project_id,
-            "instructions": inst_out, "commitments": com_out, "checkpoint": checkpoint, "pier": pier,
+            "instructions": inst_out, "commitments": com_out, "checkpoint": checkpoint, "recovered": recovered, "pier": pier,
             "references": references, "withdrawn": withdrawn, "deferred_commitments": deferred,
             "pending_proposals": pending, "gaps": gaps, "complete": complete, "generated_at": fmt_time(now),
         }}))
@@ -1364,6 +1527,15 @@ impl Store {
                 check(&mut i.source)?;
             }
         }
+        if let Some(r) = &payload.recovered {
+            if parse_time(&r.through).is_none() {
+                return Err(RpcError::invalid_params("recovered.through must be an RFC 3339 time"));
+            }
+            if r.files.len() > 100 || r.files.iter().any(|f| f.is_empty() || f.len() > 1000) {
+                return Err(RpcError::invalid_params("recovered.files takes up to 100 paths"));
+            }
+        }
+        let kind = if payload.recovered.is_some() { "checkpoint.recovered" } else { "checkpoint.appended" };
         let canonical = serde_json::to_string(&payload)?;
         if canonical.len() > 64 * 1024 {
             return Err(RpcError::invalid_params("checkpoint exceeds 64 KiB"));
@@ -1401,8 +1573,8 @@ impl Store {
             )?;
         }
         tx.execute(
-            "INSERT INTO events(project_id, session_id, client, kind, gap, detail_json, occurred_at, recorded_at) VALUES (?1,?2,'rcpd','checkpoint.appended',0,?3,?4,?4)",
-            params![pid, s.id, serde_json::to_string(&json!({"checkpoint_id": a.event_id, "revision": rev}))?, now],
+            "INSERT INTO events(project_id, session_id, client, kind, gap, detail_json, occurred_at, recorded_at) VALUES (?1,?2,'rcpd',?5,0,?3,?4,?4)",
+            params![pid, s.id, serde_json::to_string(&json!({"checkpoint_id": a.event_id, "revision": rev}))?, now, kind],
         )?;
         let cv = Self::checkpoint_json(&tx, &a.event_id)?;
         tx.commit()?;
@@ -1661,6 +1833,7 @@ impl Store {
         let mut items = vec![];
         for (cid, pid, name, client) in rows {
             if let Some(payload) = Self::checkpoint_json(&self.conn, &cid)? {
+                let payload = Self::on_top_of_saved(&self.conn, payload)?;
                 items.push((cid, Target { project: sink.project_name(&pid, &name), client }, payload));
             }
         }
