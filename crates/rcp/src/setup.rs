@@ -465,6 +465,8 @@ mod tests {
         let new = "RCP_HOME='/h' '/new/rcp-claude' statusline";
         for (old, want) in [
             ("RCP_HOME='/h' '/old/rcp-claude' statusline", new.to_string()),
+            // Only Unix shells write a quote inside quotes like this.
+            #[cfg(unix)]
             ("RCP_HOME='/Users/o'\\''brien/.rcp' '/My Programs/rcp-claude' statusline", new.to_string()),
             ("/old/rcp-claude statusline", new.to_string()),
             ("RCP_STATUSLINE_CMD='~/mine.sh --a \"b\"; echo hi' RCP_HOME='/h' '/old/rcp-claude' statusline", format!("RCP_STATUSLINE_CMD='~/mine.sh --a \"b\"; echo hi' {new}")),
