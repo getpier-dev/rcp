@@ -7,7 +7,7 @@
 #
 #   & ([scriptblock]::Create((irm https://github.com/getpier-dev/rcp/releases/latest/download/install.ps1))) claude service
 #
-#   $env:RCP_VERSION = '0.2.2'     install that version instead of the newest
+#   $env:RCP_VERSION = '0.3.0'     install that version instead of the newest
 #   $env:RCP_INSTALL_DIR = '...'   put the programs somewhere else (default ~\.local\share\rcp\bin)
 #   $env:RCP_NO_SETUP = '1'        download only
 
