@@ -122,8 +122,9 @@ macOS, a systemd user service on Linux). It also adds the hooks for each app it 
 to trust new hooks (`/hooks`). `rcp setup remove` undoes all of it. Then bind each repo:
 `rcp project bind .`
 
-Running setup again keeps options you put in front of RCP's hook commands, like
-`RCP_CLAUDE_NUDGE_TURNS=1`.
+Running setup again keeps options you put in front of RCP's commands, like
+`RCP_CLAUDE_NUDGE_TURNS=1` on a hook or `RCP_STATUSLINE_CMD` on the status line. A status line of
+your own is never changed.
 
 ### Windows
 

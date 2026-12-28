@@ -1,4 +1,4 @@
-//! `rcp setup` for Cursor and Antigravity, against a throwaway HOME.
+//! `rcp setup` against a throwaway HOME.
 
 use serde_json::{json, Value};
 use std::path::Path;
@@ -86,5 +86,25 @@ fn an_option_on_antigravitys_stop_hook_survives_setup() {
     std::fs::write(&ag, v.to_string()).unwrap();
     assert!(setup(&home, &["antigravity"]).0);
     assert_eq!(read(&ag), v);
+    std::fs::remove_dir_all(home).unwrap();
+}
+
+// Someone who built RCP themselves and then installs the download.
+#[cfg(unix)]
+#[test]
+fn claudes_status_line_moves_with_the_hooks() {
+    let home = std::env::temp_dir().join(rcp_core::ids::new_id("home"));
+    let f = home.join(".claude/settings.json");
+    std::fs::create_dir_all(f.parent().unwrap()).unwrap();
+    let old = json!({"statusLine": {"type": "command", "command": "RCP_STATUSLINE_CMD='my line' RCP_HOME='/x' '/src/target/release/rcp-claude' statusline"}});
+    std::fs::write(&f, old.to_string()).unwrap();
+    let (ok, out) = setup(&home, &["claude"]);
+    assert!(ok, "{out}");
+    let v = read(&f);
+    let cmd = v["statusLine"]["command"].as_str().unwrap();
+    assert!(cmd.starts_with("RCP_STATUSLINE_CMD='my line' RCP_HOME=") && cmd.ends_with(" statusline"), "{cmd}");
+    assert!(!v.to_string().contains("/src/target/release"), "{v}");
+    assert!(setup(&home, &["claude"]).0);
+    assert_eq!(read(&f), v, "a second run changes nothing");
     std::fs::remove_dir_all(home).unwrap();
 }

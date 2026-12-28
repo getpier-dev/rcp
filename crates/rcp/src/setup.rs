@@ -184,12 +184,78 @@ pub fn merge_claude(target: &mut Value, snippet: &Value) {
             allow.extend(snippet["permissions"]["allow"].as_array().cloned().unwrap_or_default());
         }
     }
-    // A status line the user already has stays theirs.
-    if !o.contains_key("statusLine") {
-        if let Some(s) = snippet.get("statusLine") {
-            o.insert("statusLine".into(), s.clone());
+    // A status line the user already has stays theirs; an RCP one from another copy moves to this one.
+    if let Some(new) = snippet.get("statusLine") {
+        match o.get_mut("statusLine") {
+            None => {
+                o.insert("statusLine".into(), new.clone());
+            }
+            Some(old) => {
+                let cmd = old["command"].as_str().zip(new["command"].as_str()).and_then(|(old, new)| moved_statusline(old, new));
+                if let Some(cmd) = cmd {
+                    old["command"] = cmd.into();
+                }
+            }
         }
     }
+}
+
+/// `new` with the variables someone set in front of `old`, when `old` is nothing but RCP's own
+/// status line command. A script or a longer command that happens to call RCP is the user's: None.
+fn moved_statusline(old: &str, new: &str) -> Option<String> {
+    let words = shell_words(old)?;
+    let vars = words.iter().take_while(|w| is_assignment(w)).count();
+    // PowerShell needs `&` in front of a quoted program.
+    let rest = &words[vars..];
+    let rest = rest.strip_prefix(&["&"]).unwrap_or(rest);
+    let bare = rest.first()?.trim_matches(['\'', '"']);
+    let name = bare.rsplit(['/', '\\']).next()?;
+    let rcp = matches!(name, "rcp-claude" | "rcp-claude.exe");
+    if !rcp || !matches!(rest[1..], ["statusline"] | ["statusline", "--home", _]) {
+        return None;
+    }
+    let keep: Vec<&str> = words[..vars].iter().copied().filter(|w| !w.starts_with("RCP_HOME=")).collect();
+    Some(keep.into_iter().chain([new]).collect::<Vec<_>>().join(" "))
+}
+
+fn is_assignment(word: &str) -> bool {
+    word.split_once('=').is_some_and(|(k, _)| !k.is_empty() && !k.starts_with(|c: char| c.is_ascii_digit()) && k.chars().all(|c| c == '_' || c.is_ascii_alphanumeric()))
+}
+
+/// The words of one plain shell command, as written, quotes included. None when it is more than
+/// that (a pipe, a second command, a redirect) or a quote is left open.
+fn shell_words(cmd: &str) -> Option<Vec<&str>> {
+    let mut words = vec![];
+    let (mut start, mut quote) = (None, None);
+    let mut chars = cmd.char_indices();
+    while let Some((i, c)) = chars.next() {
+        match quote {
+            Some(q) if c == q => quote = None,
+            Some('"') if c == '\\' && !cfg!(windows) => {
+                chars.next();
+            }
+            Some(_) => {}
+            None if c == ' ' || c == '\t' => {
+                if let Some(s) = start.take() {
+                    words.push(&cmd[s..i]);
+                }
+                continue;
+            }
+            // `&` alone at the start is PowerShell running a quoted program.
+            None if c == '&' && words.is_empty() && start.is_none() && cmd[i + 1..].starts_with(' ') => {}
+            None if ";|&<>()#\n\r".contains(c) => return None,
+            None if c == '\'' || c == '"' => quote = Some(c),
+            None if c == '\\' && !cfg!(windows) => {
+                chars.next();
+            }
+            None => {}
+        }
+        start.get_or_insert(i);
+    }
+    if let Some(s) = start {
+        words.push(&cmd[s..]);
+    }
+    quote.is_none().then_some(words)
 }
 
 pub fn strip_claude(target: &mut Value) -> usize {
@@ -392,6 +458,55 @@ mod tests {
         assert_eq!(s["hooks"]["Stop"].as_array().unwrap().len(), 1);
         assert!(s["hooks"].get("SessionStart").is_none());
         assert!(s["env"].get("RCP_HOME").is_none());
+    }
+
+    #[test]
+    fn an_old_rcp_status_line_moves_to_this_copy() {
+        let new = "RCP_HOME='/h' '/new/rcp-claude' statusline";
+        for (old, want) in [
+            ("RCP_HOME='/h' '/old/rcp-claude' statusline", new.to_string()),
+            // Only Unix shells write a quote inside quotes like this.
+            #[cfg(unix)]
+            ("RCP_HOME='/Users/o'\\''brien/.rcp' '/My Programs/rcp-claude' statusline", new.to_string()),
+            ("/old/rcp-claude statusline", new.to_string()),
+            ("RCP_STATUSLINE_CMD='~/mine.sh --a \"b\"; echo hi' RCP_HOME='/h' '/old/rcp-claude' statusline", format!("RCP_STATUSLINE_CMD='~/mine.sh --a \"b\"; echo hi' {new}")),
+            ("RCP_HOME='/h' NO_COLOR=1 '/old/rcp-claude' statusline", format!("NO_COLOR=1 {new}")),
+        ] {
+            let mut s = json!({"statusLine": {"type": "command", "padding": 0, "command": old}});
+            let snip = json!({"hooks": {}, "statusLine": {"type": "command", "command": new}});
+            merge_claude(&mut s, &snip);
+            merge_claude(&mut s, &snip);
+            assert_eq!(s["statusLine"], json!({"type": "command", "padding": 0, "command": want}), "{old}");
+        }
+        // As Windows writes them.
+        for old in [r#""C:\Old Dir\rcp-claude.exe" statusline --home "D:\my rcp""#, r#"& "C:\Old Dir\rcp-claude.exe" statusline"#, "C:/old/rcp-claude.exe statusline"] {
+            assert_eq!(moved_statusline(old, "NEW").as_deref(), Some("NEW"), "{old}");
+        }
+    }
+
+    #[test]
+    fn a_status_line_that_only_mentions_rcp_stays_as_it_is() {
+        for old in [
+            "~/line.sh",
+            "~/line.sh | '/old/rcp-claude' statusline",
+            "'/old/rcp-claude' statusline; date",
+            "'/old/rcp-claude' statusline > /tmp/x",
+            "'/old/rcp-claude' statusline --extra",
+            "~/rcp-claude-line.sh statusline",
+            "bash /old/rcp-claude statusline",
+            "'/old/rcp-claude statusline",
+            "RCP_HOME=/h",
+            "",
+        ] {
+            let mut s = json!({"statusLine": {"command": old}});
+            merge_claude(&mut s, &json!({"hooks": {}, "statusLine": {"command": "NEW"}}));
+            assert_eq!(s["statusLine"]["command"], old);
+        }
+        for odd in [json!("text"), json!(null), json!({"type": "static"}), json!([1])] {
+            let mut s = json!({"statusLine": odd});
+            merge_claude(&mut s, &json!({"hooks": {}, "statusLine": {"command": "NEW"}}));
+            assert_eq!(s["statusLine"], odd);
+        }
     }
 
     #[test]
