@@ -77,16 +77,16 @@ jobs:
         if: runner.os != 'Windows'
         run: |
           mkdir -p dist/pack
-          for b in rcp rcpd rcp-claude rcp-codex rcp-cursor rcp-antigravity rcp-probe; do
+          for b in rcp rcpd rcp-claude rcp-codex rcp-cursor rcp-antigravity rcp-opencode rcp-probe; do
             cp "target/$TARGET/release/$b" dist/pack/
           done
-          tar -czf "dist/rcp-$TARGET.tar.gz" -C dist/pack rcp rcpd rcp-claude rcp-codex rcp-cursor rcp-antigravity rcp-probe
+          tar -czf "dist/rcp-$TARGET.tar.gz" -C dist/pack rcp rcpd rcp-claude rcp-codex rcp-cursor rcp-antigravity rcp-opencode rcp-probe
       - name: Pack
         if: runner.os == 'Windows'
         shell: pwsh
         run: |
           New-Item -ItemType Directory dist | Out-Null
-          $bins = 'rcp', 'rcpd', 'rcpw', 'rcp-claude', 'rcp-codex', 'rcp-cursor', 'rcp-antigravity', 'rcp-probe'
+          $bins = 'rcp', 'rcpd', 'rcpw', 'rcp-claude', 'rcp-codex', 'rcp-cursor', 'rcp-antigravity', 'rcp-opencode', 'rcp-probe'
           Compress-Archive ($bins | ForEach-Object { "target\$env:TARGET\release\$_.exe" }) "dist\rcp-$env:TARGET.zip"
       # Windows PowerShell 5.1, the one every Windows has.
       - name: Install from the package

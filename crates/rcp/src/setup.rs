@@ -1,4 +1,4 @@
-//! `rcp setup`: wire RCP into Claude Code, Codex, Cursor and Antigravity and keep `rcpd` running, in one step.
+//! `rcp setup`: wire RCP into Claude Code, Codex, Cursor, Antigravity and OpenCode and keep `rcpd` running, in one step.
 //!
 //! It only adds RCP's own entries and leaves everything else in the files as it was. Each file it
 //! changes is copied to `<file>.rcp-backup` first, and `rcp setup remove` takes RCP's entries
@@ -41,13 +41,20 @@ pub fn antigravity_hooks_path() -> PathBuf {
     home().join(".gemini").join("config").join("hooks.json")
 }
 
+/// Where both OpenCode 1 and 2 load a user's own plugins from.
+pub fn opencode_plugin_path() -> PathBuf {
+    let config = std::env::var_os("XDG_CONFIG_HOME").filter(|d| !d.is_empty()).map(PathBuf::from).unwrap_or_else(|| home().join(".config"));
+    config.join("opencode").join("plugins").join("rcp.js")
+}
+
 /// Is this app on the machine? Cursor and Antigravity are often installed without a command.
 pub fn installed(part: &str) -> bool {
     let any = |dirs: &[&str]| dirs.iter().any(|d| home().join(d).is_dir());
     let app = |name: &str| cfg!(target_os = "macos") && Path::new("/Applications").join(name).is_dir();
     match part {
-        "cursor" => has("cursor") || any(&[".cursor"]) || app("Cursor.app"),
+        "cursor" => has("cursor") || any(&[".cursor"]) || app("Cursor.app") || app("Grok Build.app"),
         "antigravity" => has("agy") || any(&[".gemini/antigravity", ".gemini/antigravity-cli", ".gemini/antigravity-ide"]) || app("Antigravity.app"),
+        "opencode" => has("opencode") || any(&[".opencode"]) || app("OpenCode.app") || opencode_plugin_path().ancestors().nth(2).is_some_and(Path::is_dir),
         // Their Windows installers don't always put them on PATH.
         p => has(p) || (cfg!(windows) && any(&[&format!(".{p}")])),
     }
@@ -308,9 +315,16 @@ fn write_json(path: &Path, v: &Value) -> Result<(), String> {
     sys::replace_file(&tmp, &real).map_err(|e| format!("can't write {}: {e}", real.display()))
 }
 
-fn adapter_json(bin: &str) -> Result<Value, String> {
+fn adapter_settings(bin: &str) -> Result<String, String> {
     let out = Command::new(bin_dir().join(sys::exe(bin))).arg("settings").output().map_err(|e| format!("can't run {bin}: {e}. Build the workspace so it sits next to rcp."))?;
-    let text = String::from_utf8_lossy(&out.stdout);
+    if !out.status.success() {
+        return Err(format!("{bin} settings failed"));
+    }
+    Ok(String::from_utf8_lossy(&out.stdout).to_string())
+}
+
+fn adapter_json(bin: &str) -> Result<Value, String> {
+    let text = adapter_settings(bin)?;
     // rcp-codex prints a comment, the hooks.json, then other forms; take the first JSON object.
     let start = text.find('{').ok_or(format!("{bin} settings printed no JSON"))?;
     let mut de = serde_json::Deserializer::from_str(&text[start..]).into_iter::<Value>();
@@ -409,6 +423,37 @@ pub fn antigravity(remove: bool) -> Result<String, String> {
     ))
 }
 
+/// OpenCode loads plugins, not hooks. Ours is one file, and the whole file is RCP's.
+pub fn opencode(remove: bool) -> Result<String, String> {
+    let path = opencode_plugin_path();
+    let old = match std::fs::read_to_string(&path) {
+        Ok(t) => Some(t),
+        Err(e) if e.kind() == std::io::ErrorKind::NotFound => None,
+        Err(e) => return Err(format!("can't read {}: {e}", path.display())),
+    };
+    let mine = old.as_ref().is_some_and(|t| t.starts_with(crate::adapter::opencode::MARK));
+    if remove {
+        if mine {
+            std::fs::remove_file(&path).map_err(|e| format!("can't delete {}: {e}", path.display()))?;
+        }
+        return Ok(format!("OpenCode: {} {}", if mine { "removed the RCP plugin at" } else { "there was no RCP plugin at" }, path.display()));
+    }
+    if old.is_some() && !mine {
+        return Err(format!("{} is a plugin that isn't RCP's; rename it and run setup again", path.display()));
+    }
+    let new = adapter_settings("rcp-opencode")?;
+    if old.as_ref() != Some(&new) {
+        let dir = path.parent().unwrap();
+        std::fs::create_dir_all(dir).map_err(|e| format!("can't create {}: {e}", dir.display()))?;
+        // OpenCode loads every .js file in this folder, so the unfinished one is named otherwise.
+        let real = sys::canonicalize(&path).unwrap_or_else(|_| path.clone());
+        let tmp = real.with_extension("rcp-tmp");
+        std::fs::write(&tmp, &new).map_err(|e| format!("can't write {}: {e}", tmp.display()))?;
+        sys::replace_file(&tmp, &real).map_err(|e| format!("can't write {}: {e}", real.display()))?;
+    }
+    Ok(format!("OpenCode: plugin added at {}. It needs OpenCode 1.18.29 or newer.", path.display()))
+}
+
 /// The commands printed next need rcpd answering; wait for its socket briefly.
 fn wait_ready(rcp_home: &Path) -> Result<(), String> {
     let sock = crate::client::socket_path(rcp_home);
@@ -436,7 +481,7 @@ pub const WATCHER_SOCKET: &str = "rcpw.sock";
 pub const STOP: &str = "stop";
 
 /// The commands people and agents type.
-pub const BINS: [&str; 7] = ["rcp", "rcpd", "rcp-claude", "rcp-codex", "rcp-cursor", "rcp-antigravity", "rcp-probe"];
+pub const BINS: [&str; 8] = ["rcp", "rcpd", "rcp-claude", "rcp-codex", "rcp-cursor", "rcp-antigravity", "rcp-opencode", "rcp-probe"];
 
 #[cfg(test)]
 mod tests {

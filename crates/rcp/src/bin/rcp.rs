@@ -31,7 +31,7 @@ const USAGE: &str = "usage: rcp [--json] <command>
   handoff-ref --session S                   single-use reference for launching a separate session
   sync <status|flush|pull> [--path P]
 
-  setup [claude] [codex] [cursor] [antigravity] [service]
+  setup [claude] [codex] [cursor] [antigravity] [opencode] [service]
                                            wire the hooks and keep rcpd running (default: all that apply)
   setup remove [any of the above]           take RCP's entries and the service out again
   pier login [--url URL]                    paste a Pier API key (stored in $RCP_HOME/pier.json, 0600)
@@ -426,8 +426,8 @@ fn setup(a: &Args) {
     let words: Vec<&str> = a.pos.iter().skip(1).map(String::as_str).collect();
     let remove = words.contains(&"remove");
     let named: Vec<&str> = words.iter().copied().filter(|w| *w != "remove").collect();
-    if let Some(w) = named.iter().find(|w| !["claude", "codex", "cursor", "antigravity", "service"].contains(w)) {
-        die(&format!("unknown setup part {w}: use claude, codex, cursor, antigravity or service"));
+    if let Some(w) = named.iter().find(|w| !["claude", "codex", "cursor", "antigravity", "opencode", "service"].contains(w)) {
+        die(&format!("unknown setup part {w}: use claude, codex, cursor, antigravity, opencode or service"));
     }
     let want = |p: &str| if named.is_empty() { remove || p == "service" || setup::installed(p) } else { named.contains(&p) };
     let mut ok = true;
@@ -456,6 +456,9 @@ fn setup(a: &Args) {
     }
     if want("antigravity") {
         report(setup::antigravity(remove));
+    }
+    if want("opencode") {
+        report(setup::opencode(remove));
     }
     if !remove && ok {
         println!(

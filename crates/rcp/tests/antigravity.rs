@@ -1,5 +1,5 @@
 //! Antigravity adapter, driven with payloads in the shape Antigravity documents
-//! (https://antigravity.google/docs/hooks) and a log like the app writes.
+//! (https://antigravity.google/docs/hooks), as the app (2.43.1) sends it, and a log like it writes.
 
 mod common;
 use common::*;
@@ -221,4 +221,34 @@ fn the_command_in_the_packet_reaches_the_same_rcpd() {
     let at = line.find(" --home ").unwrap();
     let without = format!("{}{}", &line[..at], &line[at + line[at..].find(" checkpoint").unwrap()..]);
     assert!(!run(&without).status.success(), "without the folder it finds no rcpd: {without}");
+}
+
+#[test]
+fn unsaved_work_is_found_from_what_the_tools_did() {
+    let h = H::new();
+    let ws = h.ws("repo");
+    h.bind(&ws);
+    let mut c = Chat::new(&h, &ws, "conv-1");
+    let done = |c: &Chat, name: &str, args: Value, extra: Value| {
+        let mut v = json!({"toolCall": {"id": "1", "name": name, "args": args}, "error": ""});
+        v.as_object_mut().unwrap().extend(extra.as_object().unwrap().clone());
+        assert_eq!(c.hook("PostToolUse", v), json!({}));
+    };
+    let write = |f: &str| json!({"Path": ws.join(f), "Content": "hunter2"});
+    done(&c, "write_file", write("early.rs"), json!({}));
+    assert!(!h.home.join("journal").exists(), "nothing before RCP greeted the chat");
+    c.say("go");
+    done(&c, "write_file", write("src/a.rs"), json!({}));
+    done(&c, "write_file", write("src/no.rs"), json!({"error": "denied"}));
+    done(&c, "run_command", json!({"CommandLine": "TOKEN=hunter2 npm test -- --token hunter2"}), json!({"result": "Command exited with code 1.\n\nCommand output:\nhunter2"}));
+    // A subagent's edits aren't its parent's to report.
+    let mut sub = Chat::new(&h, &ws, "conv-2");
+    sub.root = "conv-1".into();
+    sub.say("look");
+    done(&sub, "write_file", write("src/sub.rs"), json!({}));
+    c.stop(json!({"terminationReason": "ERROR", "error": "quota"}));
+    let next = h.session_start("claude", &ws, "startup").unwrap();
+    assert!(next.contains("an Antigravity session's log") && next.contains("src/a.rs"), "{next}");
+    assert!(!next.contains("src/no.rs") && !next.contains("src/sub.rs") && !next.contains("hunter2"), "{next}");
+    assert!(next.contains("`npm test` (failed)"), "{next}");
 }

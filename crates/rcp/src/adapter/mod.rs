@@ -1,8 +1,8 @@
 //! Lifecycle adapters for agent apps. `hook` holds the shared behaviour, written for the
 //! Claude-Code-style contract (JSON on stdin; `hookSpecificOutput.additionalContext` to
 //! inject; `decision: block` on Stop/SubagentStop), which Codex shares. Verified against
-//! Claude Code 2.1.337 and Codex CLI 0.167.0. `cursor` and `antigravity` translate their
-//! app's hooks into it. Each app is a `Profile`; the `rcp-<app>` binaries only select one.
+//! Claude Code 2.1.337 and Codex CLI 0.167.0. `cursor`, `antigravity` and `opencode`
+//! translate their app's hooks into it. Each app is a `Profile`; the `rcp-<app>` binaries only select one.
 //!
 //! The adapter always connects with the bridge role and never reads the user token.
 
@@ -10,6 +10,8 @@ pub mod antigravity;
 pub mod bridge;
 pub mod cursor;
 pub mod hook;
+mod journal;
+pub mod opencode;
 mod recover;
 mod state;
 pub mod usage;
@@ -25,6 +27,7 @@ pub enum Dialect {
     Claude,
     Cursor,
     Antigravity,
+    OpenCode,
 }
 
 pub struct Profile {
@@ -95,6 +98,18 @@ pub const ANTIGRAVITY: Profile = Profile {
         "run it with `BypassSandbox: true` and let the user approve it; to stop being asked, they can allow the program, with its full path, under Settings > Permissions"
     },
     sandboxed: true,
+};
+
+pub const OPENCODE: Profile = Profile {
+    client: "opencode",
+    event_prefix: "opencode",
+    bin: "rcp-opencode",
+    env_prefix: "RCP_OPENCODE",
+    label: "OpenCode",
+    dialect: Dialect::OpenCode,
+    // It runs commands without a sandbox.
+    sandbox_help: "run the same command again and let the user approve it",
+    sandboxed: false,
 };
 
 static PROFILE: OnceLock<&'static Profile> = OnceLock::new();

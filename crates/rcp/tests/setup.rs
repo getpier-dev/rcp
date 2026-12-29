@@ -108,3 +108,30 @@ fn claudes_status_line_moves_with_the_hooks() {
     assert_eq!(read(&f), v, "a second run changes nothing");
     std::fs::remove_dir_all(home).unwrap();
 }
+
+#[test]
+fn opencodes_plugin_is_one_file_of_our_own() {
+    let home = std::env::temp_dir().join(rcp_core::ids::new_id("home"));
+    let f = home.join(".config/opencode/plugins/rcp.js");
+    let run = |args: &[&str]| {
+        let rcp = env!("CARGO_BIN_EXE_rcp");
+        let o = Command::new(rcp).arg("setup").args(args).env("HOME", &home).env("USERPROFILE", &home).env("RCP_HOME", home.join("rcp")).env_remove("XDG_CONFIG_HOME").output().unwrap();
+        (o.status.success(), format!("{}{}", String::from_utf8_lossy(&o.stdout), String::from_utf8_lossy(&o.stderr)))
+    };
+    for _ in 0..2 {
+        let (ok, out) = run(&["opencode"]);
+        assert!(ok && out.contains("1.18.29"), "{out}");
+    }
+    let text = std::fs::read_to_string(&f).unwrap();
+    assert!(text.contains("rcp-opencode") && text.contains("id: \"rcp\""), "{text}");
+    assert!(run(&["remove", "opencode"]).0);
+    assert!(!f.exists());
+    assert!(run(&["remove", "opencode"]).0, "nothing left to remove is fine");
+
+    // A plugin of the user's with our name is not ours to replace or delete.
+    std::fs::write(&f, "export default {}").unwrap();
+    assert!(!run(&["opencode"]).0);
+    run(&["remove", "opencode"]);
+    assert_eq!(std::fs::read_to_string(&f).unwrap(), "export default {}");
+    std::fs::remove_dir_all(home).unwrap();
+}

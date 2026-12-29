@@ -25,7 +25,9 @@ RCP is a single-user local runtime. What it does and does not protect:
   process.
 * Nothing leaves the machine unless you turn sync on for a project.
 * To recover unsaved work, the Claude Code and Codex adapters read the end of the session log
-  the app already keeps. File names inside the project and the names of well-known commands are
+  the app already keeps. The Cursor, Antigravity and OpenCode adapters keep their own notes of
+  finished tool calls in `$RCP_HOME/journal/`, readable only by you. Notes left alone for 14 days are
+  deleted when a new chat makes its first. In both cases file names inside the project and the names of well-known commands are
   kept. Messages, output, code, command arguments and the log's path are not.
 
 Reports that break these properties (for example, a bridge-role client creating

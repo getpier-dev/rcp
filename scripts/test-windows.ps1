@@ -67,7 +67,9 @@ try {
   [IO.File]::WriteAllText($claude, $mine)
   $pathBefore = [Environment]::GetEnvironmentVariable('Path', 'User')
   Install   # nothing named, so it also changes PATH
-  Install codex cursor antigravity
+  Install codex cursor antigravity opencode
+  $plugin = Join-Path $env:USERPROFILE '.config\opencode\plugins\rcp.js'
+  Check (Test-Path $plugin) "OpenCode's plugin is there"
   Check (@(Rcpd).Count -eq 1) 'one rcpd runs'
   Check ("$([Environment]::GetEnvironmentVariable('Path', 'User'))".Split(';') -contains $dir) 'the folder is on PATH'
   $run = 'HKCU:\Software\Microsoft\Windows\CurrentVersion\Run'
@@ -175,6 +177,7 @@ try {
     if ($text -match 'rcp') { Write-Host $text }
     Check ($text -notmatch 'rcp') "nothing of RCP is left in $f"
   }
+  Check (-not (Test-Path $plugin)) "OpenCode's plugin is gone"
   Write-Host "`nAll passed." -ForegroundColor Green
 } catch {
   Write-Host "$_" -ForegroundColor Red

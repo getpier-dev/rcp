@@ -1,4 +1,5 @@
-//! Recover work that a session never checkpointed, from the log its app keeps on this computer.
+//! Recover work that a session never checkpointed, from the log its app keeps on this computer,
+//! or, for apps whose log can't be read, from the notes RCP's own hooks made (`journal`).
 //!
 //! A usage limit, a crash or a closed window can stop an agent before it saves. The log still
 //! shows what it did. This reads three facts from it: the files its edit tools changed, the
@@ -9,7 +10,7 @@
 //! command only the tool and its subcommand are kept (`npm run build`, `git push`): arguments
 //! can hold keys, and an allowlist can't miss one the way a filter for secrets can.
 
-use super::{hook, profile, usage};
+use super::{hook, journal, profile, usage};
 use crate::client::Client;
 use crate::time::{fmt_time, parse_time};
 use serde_json::{json, Value};
@@ -87,16 +88,22 @@ pub(super) fn on() -> bool {
     profile().env("RECOVER").as_deref() != Some("0")
 }
 
-/// The log of a session whose app writes one we can read.
-pub(super) fn log_of(input: &Value) -> Option<&str> {
-    (on() && matches!(profile().client, "claude-code" | "codex")).then(|| hook::s(input, "transcript_path"))?
+/// The log of a session: its app's, if we can read that one, else our own journal.
+pub(super) fn log_of(input: &Value) -> Option<String> {
+    if !on() {
+        return None;
+    }
+    if journal::kept_for(profile().client) {
+        return hook::s(input, "session_id").map(|id| journal::path(id).to_string_lossy().to_string());
+    }
+    hook::s(input, "transcript_path").map(String::from)
 }
 
 /// This session just stopped. Returns whether something was recovered.
 pub(super) fn own(c: &mut Client, sid: &str, input: &Value, why: Why) -> bool {
     let Some(log) = log_of(input) else { return false };
     let Ok(r) = c.call("sessions/unsaved", json!({"session_id": sid})) else { return false };
-    r["sessions"].as_array().and_then(|a| a.first()).is_some_and(|s| look(c, s, log, why))
+    r["sessions"].as_array().and_then(|a| a.first()).is_some_and(|s| look(c, s, &log, why))
 }
 
 /// Sessions in this project that stopped without a word. Called when a new one starts.
@@ -168,7 +175,7 @@ fn checkpoint(s: &Value, log: &str, why: Why) -> Option<Value> {
         Why::Found => format!("it went quiet at {at} without saving this, and may still be open"),
     };
     let since = saved_at.map_or("It had saved nothing before".into(), |t| format!("Its last save was at {t}"));
-    let mut lines = vec![format!("Recovered by RCP from a {} session's log, not reported by an agent: {how}. {since}.", label(client))];
+    let mut lines = vec![format!("Recovered by RCP from {} session's log, not reported by an agent: {how}. {since}.", label(client))];
     lines.extend(found.lines);
     if s["saved_checks"] == true {
         lines.push("Whatever it had saved as verified was checked before these changes.".into());
@@ -186,7 +193,13 @@ fn checkpoint(s: &Value, log: &str, why: Why) -> Option<Value> {
 }
 
 fn label(client: &str) -> &'static str {
-    if client == "codex" { "Codex" } else { "Claude Code" }
+    match client {
+        "codex" => "a Codex",
+        "cursor" => "a Cursor",
+        "antigravity" => "an Antigravity",
+        "opencode" => "an OpenCode",
+        _ => "a Claude Code",
+    }
 }
 
 struct Found {
@@ -348,9 +361,31 @@ fn parse(client: &str, text: &str, partial: bool, since: i64) -> Log {
         if at <= since {
             continue;
         }
-        if client == "codex" { codex_line(&v, at, &mut r) } else { claude_line(&v, at, &mut r) }
+        match client {
+            "codex" => codex_line(&v, at, &mut r),
+            c if journal::kept_for(c) => journal_line(&v, at, &mut r),
+            _ => claude_line(&v, at, &mut r),
+        }
     }
     r
+}
+
+/// One of our own notes. They are made once a tool finished, so nothing is ever unfinished.
+fn journal_line(v: &Value, at: i64, r: &mut Log) {
+    let list = |k: &str| v[k].as_array().map(|a| a.iter().filter_map(Value::as_str).map(String::from).collect::<Vec<_>>());
+    let did = match (list("files"), list("ran")) {
+        (Some(files), _) => Did::Edit(files),
+        (None, Some(names)) => Did::Run(names),
+        _ => return,
+    };
+    let outcome = match v["result"].as_str() {
+        Some("worked") => Outcome::Worked,
+        Some("failed") => Outcome::Failed,
+        _ => Outcome::Unclear,
+    };
+    r.through = r.through.max(at);
+    r.acted = r.acted.max(at);
+    r.actions.push(Action { id: String::new(), did, outcome, fine: Outcome::Worked });
 }
 
 fn claude_line(v: &Value, at: i64, r: &mut Log) {
@@ -500,7 +535,7 @@ const THEN: [&str; 4] = ["run", "compose", "exec", "pr"];
 
 /// The commands in a shell line that are worth naming, without their arguments, and whether the
 /// line's own result says how they went: `npm test | tail` and `npm test; echo done` always work.
-fn named(script: &str) -> (Vec<String>, bool) {
+pub(super) fn named(script: &str) -> (Vec<String>, bool) {
     let mut out: Vec<String> = vec![];
     let mut clear = true;
     let mut hidden = false;

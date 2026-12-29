@@ -1,10 +1,10 @@
 //! Lifecycle hook handler shared by the agent adapters. `handle` speaks the Claude Code
-//! hook contract, which Codex shares; `cursor` and `antigravity` translate their app's
+//! hook contract, which Codex shares; `cursor`, `antigravity` and `opencode` translate their app's
 //! events into it and its answers back. One process per hook event; always exits 0 so a
 //! missing runtime never blocks the user's session. When the runtime is
 //! unreachable the event is spooled locally and replayed later as a gap.
 
-use super::{antigravity, connect, cursor, packet_text, profile, recover, usage, Dialect};
+use super::{antigravity, connect, cursor, opencode, packet_text, profile, recover, usage, Dialect};
 use crate::client::{default_home, Client, ClientError};
 use crate::time::{fmt_time, Clock};
 use serde_json::{json, Value};
@@ -57,9 +57,10 @@ pub(super) fn s<'a>(v: &'a Value, k: &str) -> Option<&'a str> {
 
 /// RCP lifecycle event for a Claude prompt. A prompt that starts with "handoff"
 /// (optionally "/handoff" or "[handoff]") is a handoff boundary; others are turns.
+/// `opencode run` passes the prompt on in quotes.
 pub(super) fn prompt_event(prompt: &str) -> &'static str {
     let p = prompt.trim_start().to_ascii_lowercase();
-    let p = p.trim_start_matches(['/', '[']);
+    let p = p.trim_start_matches(['"', '/', '[']);
     match p.strip_prefix("handoff") {
         Some(rest) if !rest.starts_with(|c: char| c.is_alphanumeric() || matches!(c, '_' | '-' | '.' | '/')) => "handoff",
         _ => "turn",
@@ -75,6 +76,7 @@ pub fn run() {
         Dialect::Claude => claude(&input),
         Dialect::Cursor => cursor::run(&input),
         Dialect::Antigravity => antigravity::run(&input),
+        Dialect::OpenCode => opencode::run(&input),
     }
 }
 
@@ -515,6 +517,7 @@ mod tests {
         assert_eq!(super::prompt_event("handoff: wrap up"), "handoff");
         assert_eq!(super::prompt_event("  /handoff"), "handoff");
         assert_eq!(super::prompt_event("[HANDOFF] now"), "handoff");
+        assert_eq!(super::prompt_event("\"handoff please\""), "handoff");
         assert_eq!(super::prompt_event("please fix the handoff code"), "turn");
         assert_eq!(super::prompt_event("handoff_test.rs fails"), "turn");
         assert_eq!(super::prompt_event("handoffs are slow, why?"), "turn");
