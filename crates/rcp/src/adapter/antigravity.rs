@@ -8,11 +8,12 @@
 //! call and only the entries' types. Injected steps stay in the conversation, so a packet goes
 //! in once per occasion, never on every call.
 //!
-//! `PostToolUse` only notes which files and commands a tool touched, for `recover`.
+//! `PostToolUse` can't add context. It only notes which files and commands a tool touched, for
+//! `recover`. When edits have gone unsaved for long, the `PreInvocation` that follows asks (`remind`).
 
 use super::hook::{self, print, s, Out};
-use super::state::{Pending, State};
-use super::{connect, journal, project_dir};
+use super::state::{Pending, State, RETRY_MS};
+use super::{connect, journal, project_dir, remind};
 use crate::ids::fnv64;
 use crate::time::Clock;
 use serde_json::{json, Value};
@@ -21,8 +22,6 @@ use std::io::{BufRead, BufReader, Seek, SeekFrom};
 pub const EVENTS: [&str; 3] = ["PreInvocation", "PostToolUse", "Stop"];
 /// Our group in `hooks.json`.
 pub const GROUP: &str = "rcp";
-
-const RETRY_MS: i64 = 30_000;
 
 pub fn hooks_json(command: &str) -> Value {
     let one = json!([{"type": "command", "command": command, "timeout": 10}]);
@@ -108,11 +107,20 @@ fn dirs(input: &Value) -> Vec<String> {
 /// Note what a tool changed, in case the session stops before it saves.
 fn after_tool(id: &str, input: &Value) {
     // A subagent's work isn't its parent's to report.
-    if root(id, input).is_some() || !State::open(id).d.greeted {
+    if root(id, input).is_some() {
+        return;
+    }
+    let mut st = State::open(id);
+    if !st.d.greeted {
         return;
     }
     let call = &input["toolCall"];
-    journal::note(id, s(call, "name").unwrap_or(""), &call["args"], outcome(input));
+    let (tool, args, how) = (s(call, "name").unwrap_or(""), &call["args"], outcome(input));
+    journal::note(id, tool, args, how);
+    if journal::edits(tool, args, how) {
+        remind::edited(&mut st.d, Clock::System.now_ms());
+        st.save();
+    }
 }
 
 /// `error` stays empty when a command fails. Only the first words of its result say so.
@@ -160,8 +168,10 @@ fn before_model(id: &str, input: &Value) -> Out {
             st.d.queue(Pending::Resume);
         }
     }
+    // In the middle of a turn: a new prompt or a packet comes first.
+    let ask = !new_prompt && st.d.pending.is_none() && root(id, input).is_none() && remind::due(&st.d, now);
     // Most model calls bring nothing new and end here, without asking the runtime.
-    if (!new_prompt && st.d.pending.is_none()) || (!new_prompt && (now - st.d.down_at).abs() < RETRY_MS) {
+    if (!new_prompt && st.d.pending.is_none() && !ask) || (!new_prompt && (now - st.d.down_at).abs() < RETRY_MS) {
         st.save();
         return out;
     }
@@ -210,6 +220,9 @@ fn before_model(id: &str, input: &Value) -> Out {
     if new_prompt && st.d.greeted && root(id, input).is_none() {
         hook::step(&mut c, "UserPromptSubmit", &inp, &mut out);
     }
+    if ask {
+        out.context.extend(remind::ask(&mut c, &mut st, &inp, now));
+    }
     st.save();
     out
 }
@@ -244,6 +257,9 @@ fn on_stop(id: &str, input: &Value) -> Out {
         hook::step(&mut c, "StopFailure", &inp, &mut out);
     } else {
         hook::step(&mut c, "Stop", &inp, &mut out);
+        if out.block.is_some() {
+            st.d.asked_at = Clock::System.now_ms();
+        }
     }
     st.d.nudged = out.block.is_some();
     if !st.save() {

@@ -202,6 +202,7 @@ yourself.
 | `SubagentStart` | link the child under the parent (`agent_id`, `agent_type`), recall for `subagent.start`, inject into the child |
 | `SubagentStop` | record the observed stop. A child with no checkpoint is asked once to record one; if it still has none, that becomes a gap for the parent |
 | `Stop` | flush the opt-in sink; after N turns without a checkpoint (`RCP_CLAUDE_NUDGE_TURNS`, default 3, 0 = off), ask once to checkpoint, and again after N more |
+| `PostToolUse` (only tools that edit files or run commands) | in a [long turn](#a-long-turn), ask for a checkpoint with the tool's result. Otherwise return without asking `rcpd` |
 | `PreCompact`, `PostCompact` | record lifecycle evidence only |
 | `SessionEnd`, `StopFailure` | record the evidence, then [recover](#work-that-was-never-saved) what the session changed and didn't save |
 | runtime unreachable | the event is spooled to `$RCP_HOME/spool` and the model is told memory was not restored. On reconnect the spool is replayed as `adapter_unavailable` gaps |
@@ -227,7 +228,8 @@ sandbox permission profile. It never trusts hooks for you.
 
 * **Hooks:** `SessionStart` (`startup`/`resume`/`compact`), `UserPromptSubmit`,
   `SubagentStart`/`SubagentStop` (parent `session_id` + `agent_id`/`agent_type`),
-  `PreCompact`/`PostCompact` (`trigger` `auto`/`manual`), `Stop` and `SessionEnd` all fire.
+  `PreCompact`/`PostCompact` (`trigger` `auto`/`manual`), `PostToolUse` (`apply_patch` and `Bash`),
+  `Stop` and `SessionEnd` all fire.
   `additionalContext` reaches both the main thread and subagents. The hook
   `session_id` equals the `codex exec` thread id.
 * **Hook trust:** Codex runs a non-managed hook only after you review and trust
@@ -253,7 +255,7 @@ Recent versions of the Cursor app are called Grok Build. They read the same file
 |---|---|
 | `sessionStart` | note that the chat is new. Cursor can lose what this hook returns, so nothing is injected here |
 | `beforeSubmitPrompt` | register the chat (its `conversation_id`) and record the turn. The first prompt gets the packet as `additional_context`, later ones only a changed rule or a `handoff`. Before Cursor 3.36 these are queued |
-| `postToolUse`, `postToolUseFailure` | note the file or command for [recovery](#work-that-was-never-saved), then inject what is queued. With nothing queued it returns without asking `rcpd` |
+| `postToolUse`, `postToolUseFailure` | note the file or command for [recovery](#work-that-was-never-saved), then inject what is queued, or ask for a checkpoint in a [long turn](#a-long-turn). With nothing to add it returns without asking `rcpd` |
 | `preToolUse` (only `Task`, which starts a subagent) | link the subagent and put its packet in front of the task it is given (`updated_input`). It never answers whether the tool may run |
 | `preCompact` | record it and queue a full packet |
 | `stop` | flush the opt-in sink; ask once for a checkpoint after N turns (`RCP_CURSOR_NUDGE_TURNS`), and again after N more, or show the commitments of a handoff that used no tool, as `followup_message` |
@@ -279,7 +281,7 @@ app, its CLI and its IDE share; `rcp-antigravity settings` only prints it.
 
 | Antigravity hook | RCP action |
 |---|---|
-| `PreInvocation` (before every model call) | first call: register the chat (its `conversationId`) and inject the packet with `injectSteps`. New prompt: record the turn, inject only changes, or everything on `handoff`. After a compaction: inject the full packet. Otherwise return without asking `rcpd` |
+| `PreInvocation` (before every model call) | first call: register the chat (its `conversationId`) and inject the packet with `injectSteps`. New prompt: record the turn, inject only changes, or everything on `handoff`. After a compaction: inject the full packet. In a [long turn](#a-long-turn): ask for a checkpoint. Otherwise return without asking `rcpd` |
 | `PostToolUse` | note the file or command for [recovery](#work-that-was-never-saved); it adds nothing to the chat |
 | `Stop` | flush the opt-in sink; ask once for a checkpoint after N turns (`RCP_ANTIGRAVITY_NUDGE_TURNS`), and again after N more, with `decision: continue`; record a turn that ended in an error |
 
@@ -307,6 +309,7 @@ never replaces a plugin of that name that isn't RCP's.
 | A session or subagent starts, or is opened again | the packet is part of the system prompt of every call | the packet is added to the conversation before the next model call |
 | You revise a rule, or say `handoff` | added to your message as a part of its own | added before the next model call |
 | After a compaction | a fresh packet replaces the one in the system prompt | the full packet, before the next model call |
+| A [turn takes long](#a-long-turn) | ask for a checkpoint, at the end of a tool's result | the same, before the next model call |
 | A turn ends | ask once for a checkpoint after N turns (`RCP_OPENCODE_NUDGE_TURNS`), and again after N more | the same, and also of a subagent before it hands back |
 | A turn dies on an error | recorded; 429 and 402 count as a usage limit | the same |
 | You delete the session | its notes for recovery are deleted | the same |
@@ -321,8 +324,25 @@ never replaces a plugin of that name that isn't RCP's.
 * **Usage figures** aren't available to plugins, so there is no warning before a limit.
 * **OpenCode 2** marks the hooks for a step and for a finished turn as experimental, so they may change.
 
-The Cursor, Antigravity and OpenCode adapters keep one small file per chat under `$RCP_HOME/hooks/`
-with what is still to be shown. It holds no prompt text and no memory.
+The adapters keep one small file per chat under `$RCP_HOME/hooks/` with what is still to be shown and
+when files were last changed. It holds no prompt text, no file names and no memory.
+
+## A long turn
+
+`Stop` asks for a checkpoint when a turn ends, but one turn can take hours. So when an edit tool
+changed files and 30 minutes later nothing has been saved, the agent gets one line asking it to save and go on.
+It comes with a tool result, so it doesn't interrupt the turn.
+
+* **Rarely.** At most once per 30 minutes, and not within 30 minutes of `Stop` asking. The time counts from
+  the first edit since the last save, so reading or running tests alone is never a reason.
+* **Change it** with `RCP_CLAUDE_NUDGE_MINUTES`, or the same with `CODEX`, `CURSOR`, `ANTIGRAVITY` or
+  `OPENCODE`. `0` turns it off.
+* **Subagents** are never asked this way, and their edits don't count for the main agent.
+* **Not seen:** files changed only by shell commands.
+
+Claude Code and Codex need the new `PostToolUse` hook and OpenCode the new plugin: run `rcp setup` again
+after updating. The installer does that for you. In Codex, then review and trust the new hook with
+`/hooks`; until you do, Codex doesn't run it, and the hooks you already trust keep working.
 
 ## Sync with Pier (optional)
 

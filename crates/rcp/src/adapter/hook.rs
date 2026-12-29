@@ -4,7 +4,8 @@
 //! missing runtime never blocks the user's session. When the runtime is
 //! unreachable the event is spooled locally and replayed later as a gap.
 
-use super::{antigravity, connect, cursor, opencode, packet_text, profile, recover, usage, Dialect};
+use super::state::State;
+use super::{antigravity, connect, cursor, journal, opencode, packet_text, profile, recover, remind, usage, Dialect};
 use crate::client::{default_home, Client, ClientError};
 use crate::time::{fmt_time, Clock};
 use serde_json::{json, Value};
@@ -89,10 +90,17 @@ fn claude(input: &Value) {
     }
     let event = s(input, "hook_event_name").unwrap_or("").to_string();
     let mut out = Out::default();
+    if event == "PostToolUse" {
+        if let Some(text) = after_tool(input) {
+            print(&json!({"hookSpecificOutput": {"hookEventName": event, "additionalContext": text}}));
+        }
+        return;
+    }
     match connect() {
         Ok(mut c) => {
             replay_spool(&mut c);
             step(&mut c, &event, input, &mut out);
+            keep_time(&event, input, &out);
             // It answered but couldn't restore anything. These apps never ask again.
             if let (true, "SessionStart" | "SubagentStart", Some(e)) = (out.context.is_empty(), event.as_str(), out.failed.take()) {
                 out.emit(&unavailable(&e));
@@ -111,6 +119,54 @@ fn claude(input: &Value) {
     if let Some(reason) = &out.block {
         print(&json!({"decision": "block", "reason": reason}));
     }
+}
+
+/// What `after_tool` has to know later: that the session is in a bound project, and when it was last asked.
+fn keep_time(event: &str, input: &Value, out: &Out) {
+    let Some(id) = s(input, "session_id") else { return };
+    match event {
+        "SessionStart" | "UserPromptSubmit" if out.bound => {
+            let mut st = State::open(id);
+            if !st.d.greeted {
+                st.d.greeted = true;
+                st.save();
+            }
+        }
+        "Stop" if out.block.is_some() => {
+            if let Some(mut st) = State::existing(id) {
+                st.d.asked_at = Clock::System.now_ms();
+                st.save();
+            }
+        }
+        _ => {}
+    }
+}
+
+/// A tool finished: note an edit, and ask for a checkpoint if work has gone unsaved for long.
+fn after_tool(input: &Value) -> Option<String> {
+    // A subagent is asked when it stops, and its edits aren't its parent's to report.
+    if s(input, "agent_id").is_some() {
+        return None;
+    }
+    let mut st = State::existing(s(input, "session_id")?).filter(|st| st.d.greeted)?;
+    let now = Clock::System.now_ms();
+    // Claude Code only runs this hook after a tool that worked. Codex starts a patch's result with its exit code.
+    let failed = s(input, "tool_response").and_then(|r| r.strip_prefix("Exit code: ")).is_some_and(|r| !r.starts_with("0\n"));
+    let how = if failed { journal::Result::Failed } else { journal::Result::Worked };
+    let edit = journal::edits(s(input, "tool_name").unwrap_or(""), &input["tool_input"], how);
+    if edit {
+        remind::edited(&mut st.d, now);
+    }
+    if remind::due(&st.d, now) {
+        match connect() {
+            Ok(mut c) => return remind::ask(&mut c, &mut st, input, now),
+            Err(_) => st.d.down_at = now,
+        }
+    } else if !edit {
+        return None;
+    }
+    st.save();
+    None
 }
 
 /// Handle one event, reporting an error on stderr. Returns whether it worked.

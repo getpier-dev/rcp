@@ -51,6 +51,19 @@ assert.equal(plugin.id, "rcp")
   await after("bash", { command: "npm test -- --token SECRET" }, { exit: 1 })
   await after("read", undefined, undefined)
 
+  // Work that went unsaved for long: the request to save is read with the tool's result.
+  await say("ses_long", "go")
+  const write = async () => {
+    const o = { title: "", output: "Wrote file", metadata: {} }
+    await h["tool.execute.after"]({ tool: "write", sessionID: "ses_long", callID: "c", args: { filePath: "a.rs" } }, o)
+    return o.output
+  }
+  assert.equal(await write(), "Wrote file")
+  process.env.RCP_OPENCODE_NUDGE_MINUTES = "0.00001"
+  assert.match(await write(), /^Wrote file\n\nRCP: .*checkpoint --session/)
+  delete process.env.RCP_OPENCODE_NUDGE_MINUTES
+  assert.equal(await write(), "Wrote file", "once")
+
   await say("ses_one", "2")
   await event("session.error", { sessionID: "ses_one", error: { name: "APIError", data: { statusCode: 429 } } })
   await event("session.idle", { sessionID: "ses_one" })
@@ -116,6 +129,15 @@ assert.equal(plugin.id, "rcp")
   await hooks["experimental.idle"]({ sessionID: "ses_sub", background: [] })
   assert.equal(said.at(-1).sessionID, "ses_sub", "a subagent is asked before it hands back")
   await hooks["execute.after"]({ tool: "shell", sessionID: "ses_two", agent: "build", input: { command: "npm test" }, status: "completed", result: { output: { exitCode: 0 } } })
+  await say("ses_long2", "go")
+  await step("ses_long2")
+  process.env.RCP_OPENCODE_NUDGE_MINUTES = "0.00001"
+  await hooks["execute.after"]({ tool: "write", sessionID: "ses_long2", agent: "build", input: { path: "a.rs" }, status: "completed", result: {} })
+  delete process.env.RCP_OPENCODE_NUDGE_MINUTES
+  const asked = await step("ses_long2")
+  assert.equal(asked.length, 1)
+  assert.match(asked[0], /^RCP: .*checkpoint --session/)
+  assert.deepEqual(await step("ses_long2"), [], "once")
   assert.match((await step("ses_forked"))[0], /RULE-ONE/, "started without a prompt")
   await say("ses_two", "2")
   await say("ses_two", "3")

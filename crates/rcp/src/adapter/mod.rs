@@ -13,6 +13,7 @@ pub mod hook;
 mod journal;
 pub mod opencode;
 mod recover;
+mod remind;
 mod state;
 pub mod usage;
 
@@ -294,6 +295,14 @@ pub fn hooks_json(command: &str, extra: &[&str]) -> serde_json::Value {
         h.insert((*ev).into(), one());
     }
     serde_json::json!({"hooks": h})
+}
+
+/// Add the hook for the reminder in a long turn to what `hooks_json` returned, for these tools.
+/// Reading and searching don't need it.
+pub fn add_tool_hook(settings: &mut serde_json::Value, tools: &str) {
+    let mut group = settings["hooks"]["Stop"].clone();
+    group[0]["matcher"] = tools.into();
+    settings["hooks"]["PostToolUse"] = group;
 }
 
 pub fn exe_and_home() -> (String, String) {

@@ -1,6 +1,7 @@
-//! What an adapter must remember between two hook processes of one conversation, for apps whose
-//! hooks don't say it themselves (Cursor, Antigravity, OpenCode): what still has to be shown to the model,
-//! and how far their log was read. It holds no prompt text and no memory, only positions.
+//! What an adapter must remember between two hook processes of one conversation: since when it has
+//! unsaved edits and, for apps whose hooks don't say it themselves (Cursor, Antigravity, OpenCode), what
+//! still has to be shown to the model and how far their log was read. It holds no prompt text and
+//! no memory, only positions and times.
 //!
 //! The file stays locked while a hook runs, so hooks of one conversation that run at the same
 //! time (Cursor's parallel tool calls) deliver a packet once.
@@ -11,7 +12,7 @@ use crate::sys;
 use serde::{Deserialize, Serialize};
 use std::fs::{File, OpenOptions};
 use std::io::{Read, Seek, SeekFrom, Write};
-use std::path::Path;
+use std::path::{Path, PathBuf};
 use std::time::{Duration, SystemTime};
 
 /// A packet the model should get as soon as the app lets a hook add context.
@@ -45,6 +46,11 @@ pub struct Data {
     pub offset: u64,
     /// Hash of the last prompt seen.
     pub prompt: Option<u64>,
+    /// First edit since the last save we know of (Unix ms; 0: none).
+    pub unsaved_since: i64,
+    pub edited_at: i64,
+    /// When the agent was last asked for a checkpoint.
+    pub asked_at: i64,
 }
 
 impl Data {
@@ -59,18 +65,25 @@ pub struct State {
     pub d: Data,
 }
 
+/// After the runtime failed to answer, tool calls don't try again for this long.
+pub const RETRY_MS: i64 = 30_000;
+
 const KEEP: Duration = Duration::from_secs(60 * 24 * 3600);
 
 impl State {
+    /// The state of a conversation that already has one.
+    pub fn existing(conversation: &str) -> Option<State> {
+        path(conversation).exists().then(|| State::open(conversation))
+    }
+
     /// Open and lock the state of one conversation. Without a usable file it still works for
     /// this one process.
     pub fn open(conversation: &str) -> State {
-        let safe = safe(conversation);
-        let dir = default_home().join("hooks").join(profile().client);
-        let path = dir.join(format!("{safe}.json"));
-        let _ = std::fs::create_dir_all(&dir);
+        let path = path(conversation);
+        let dir = path.parent().unwrap();
+        let _ = std::fs::create_dir_all(dir);
         if !path.exists() {
-            prune(&dir, KEEP);
+            prune(dir, KEEP);
         }
         let Ok(mut file) = sys::private(OpenOptions::new().read(true).write(true).create(true).truncate(false)).open(&path) else {
             return State { file: None, d: Data::default() };
@@ -87,6 +100,10 @@ impl State {
         let text = serde_json::to_string(&self.d).unwrap_or_default();
         f.seek(SeekFrom::Start(0)).and_then(|_| f.write_all(text.as_bytes())).and_then(|_| f.set_len(text.len() as u64)).is_ok()
     }
+}
+
+fn path(conversation: &str) -> PathBuf {
+    default_home().join("hooks").join(profile().client).join(format!("{}.json", safe(conversation)))
 }
 
 /// A conversation's id as a file name.

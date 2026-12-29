@@ -72,7 +72,8 @@ fn entry(tool: &str, args: &Value, result: Result) -> Option<Value> {
         Kind::Edit => {
             let mut files: Vec<String> = FILE_KEYS.iter().find_map(|k| args[*k].as_str()).map(String::from).into_iter().collect();
             files.extend(args["files"].as_array().into_iter().flatten().filter_map(Value::as_str).map(String::from));
-            for k in ["patch", "patchText", "input"] {
+            // Codex names the patch like a shell command.
+            for k in ["patch", "patchText", "input", "command"] {
                 files.extend(args[k].as_str().into_iter().flat_map(patched));
             }
             // Cursor and others may pass a patch as the whole input.
@@ -104,6 +105,11 @@ fn entry(tool: &str, args: &Value, result: Result) -> Option<Value> {
         Result::Unclear => "unclear",
     });
     Some(v)
+}
+
+/// Whether a finished tool call changed files, as far as its name and arguments say.
+pub(super) fn edits(tool: &str, args: &Value, result: Result) -> bool {
+    entry(tool, args, result).is_some_and(|v| v.get("files").is_some())
 }
 
 /// Note one finished tool call. Failing to must never get in the way of the session.
@@ -144,6 +150,7 @@ mod tests {
             ("write_file", json!({"Path": "/p/a.rs", "Content": "SECRET"})),
             ("edit", json!({"filePath": "/p/a.rs", "newString": "SECRET"})),
             ("apply_patch", json!({"patchText": "*** Begin Patch\n*** Update File: /p/a.rs\n+SECRET\n*** End Patch"})),
+            ("apply_patch", json!({"command": "*** Begin Patch\n*** Add File: /p/a.rs\n+SECRET\n*** End Patch"})),
             ("ApplyPatch", json!("*** Begin Patch\n*** Add File: /p/a.rs\n+SECRET\n*** End Patch")),
         ] {
             assert_eq!(e(tool, args), Some(json!({"files": ["/p/a.rs"], "result": "worked"})), "{tool}");

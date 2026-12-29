@@ -217,3 +217,38 @@ fn claude_stop_failure_and_statusline_usage_are_tracked() {
     let quiet = h.hook_env(json!({"hook_event_name": "UserPromptSubmit", "session_id": "cl-lim", "cwd": ws, "prompt": "x"}), &[("RCP_CLAUDE_LIMIT_WARN", "0")]);
     assert!(quiet.is_none_or(|q| !q.contains("rcp-usage")));
 }
+
+#[test]
+fn a_long_turn_is_asked_for_a_checkpoint_with_a_tool_result() {
+    let h = H::new();
+    let ws = h.ws("repo");
+    h.bind(&ws);
+    let chat = "019b-long";
+    let sid = sid_of(&cx_start(&h, chat, &ws, "startup").unwrap());
+    // As Codex CLI 0.167.0 sends them.
+    let tool = |name: &str, command: &str, response: &str, extra: Value| {
+        let mut v = json!({"hook_event_name": "PostToolUse", "session_id": chat, "turn_id": "t1", "cwd": ws, "transcript_path": "/tmp/rollout.jsonl",
+            "tool_name": name, "tool_input": {"command": command}, "tool_response": response, "tool_use_id": "exec-1"});
+        v.as_object_mut().unwrap().extend(extra.as_object().unwrap().clone());
+        cx(&h, v)
+    };
+    let patch = "*** Begin Patch\n*** Add File: a.txt\n+one\n*** End Patch";
+    let edit = |extra: Value| tool("apply_patch", patch, "Exit code: 0\nWall time: 0 seconds\nOutput:\nSuccess.", extra);
+    let ls = || tool("Bash", "ls", "a.txt\n", json!({}));
+    ls();
+    tool("apply_patch", patch, "Exit code: 1\nWall time: 0 seconds\nOutput:\nInvalid patch", json!({}));
+    edit(json!({"agent_id": "a1", "agent_type": "default"}));
+    h.minutes_pass("codex", chat, 60);
+    assert_eq!(ls(), None, "a failed patch and a subagent's are no reason");
+    assert_eq!(edit(json!({})), None);
+    h.minutes_pass("codex", chat, 31);
+    assert_eq!(edit(json!({"agent_id": "a1"})), None, "a subagent isn't asked");
+    let ask = ls().expect("asked");
+    assert!(ask.contains("31 minutes") && ask.contains("rcp-codex") && ask.contains(&sid), "{ask}");
+    assert_eq!(edit(json!({})), None, "once");
+    h.now();
+    assert!(h.bridge_cmd(CODEX, &ws, &["checkpoint", "--session", &sid, "--goal", "g"]).0);
+    h.minutes_pass("codex", chat, 31);
+    assert_eq!(ls(), None, "saved, and nothing changed since");
+    assert_eq!(h.asked(&sid), 1);
+}
