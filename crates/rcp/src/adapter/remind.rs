@@ -24,6 +24,8 @@ fn interval_ms() -> Option<i64> {
 /// An edit tool changed a file. The caller saves the state.
 pub(super) fn edited(d: &mut Data, now: i64) {
     d.edited_at = now;
+    if d.recent_edits.len() >= 128 { d.recent_edits.remove(0); }
+    d.recent_edits.push(now);
     if d.unsaved_since == 0 {
         d.unsaved_since = now;
     }
@@ -65,8 +67,8 @@ fn check(c: &mut Client, d: &mut Data, input: &Value, now: i64) -> Option<String
     };
     let saved = r["sessions"][0]["saved_at"].as_str().and_then(parse_time).unwrap_or(0);
     if saved >= d.unsaved_since {
-        // Which edit came first after that save isn't known, only that there was one.
-        d.unsaved_since = if d.edited_at > saved { saved } else { 0 };
+        d.recent_edits.retain(|&at| at > saved);
+        d.unsaved_since = d.recent_edits.first().copied().unwrap_or(if d.edited_at > saved { d.edited_at } else { 0 });
         if !due(d, now) {
             return None;
         }

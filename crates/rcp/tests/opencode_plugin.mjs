@@ -151,3 +151,17 @@ assert.equal(plugin.id, "rcp")
   stop()
   wake?.()
 }
+
+// A transient metadata lookup failure must not permanently orphan a child.
+{
+  let attempts = 0
+  const session = { get: async () => {
+    if (++attempts === 1) throw new Error("temporarily unavailable")
+    return { data: { directory: cwd } }
+  } }
+  const hooks = await plugin.server({client: { session }, directory: cwd})
+  for (let i = 0; i < 3; ++i) {
+    await hooks["chat.message"]({sessionID:"metadata"}, {message:{id:"m"}, parts:[]})
+  }
+  assert.equal(attempts, 2)
+}

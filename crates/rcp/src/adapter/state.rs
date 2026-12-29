@@ -49,6 +49,7 @@ pub struct Data {
     /// First edit since the last save we know of (Unix ms; 0: none).
     pub unsaved_since: i64,
     pub edited_at: i64,
+    pub recent_edits: Vec<i64>,
     /// When the agent was last asked for a checkpoint.
     pub asked_at: i64,
 }
@@ -108,7 +109,10 @@ fn path(conversation: &str) -> PathBuf {
 
 /// A conversation's id as a file name.
 pub(super) fn safe(conversation: &str) -> String {
-    conversation.chars().filter(|c| c.is_ascii_alphanumeric() || matches!(c, '-' | '_')).take(128).collect()
+    if !conversation.is_empty() && conversation.len() <= 128 && conversation.bytes().all(|c| c.is_ascii_alphanumeric() || matches!(c, b'-' | b'_')) {
+        return conversation.to_string();
+    }
+    format!("id.{:016x}", crate::ids::fnv64(conversation.as_bytes()))
 }
 
 /// Forget conversations nobody touched for a while. One that comes back gets a full packet again.
