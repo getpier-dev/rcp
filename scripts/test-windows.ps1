@@ -94,10 +94,11 @@ try {
   $inPs = Run 'powershell' "-NoProfile -Command `"$codex`"" (Start-Json 'x1')
   Has $inPs $rule 'Codex in PowerShell restores the rule'
   Has (Run 'cmd.exe' "/C `"$codex`"" (Start-Json 'x2')) $rule 'Codex in cmd restores the rule'
-  $cursor = (Get-Content -Raw "$env:USERPROFILE\.cursor\hooks.json" | ConvertFrom-Json).hooks.sessionStart[0].command
-  $chat = @{ hook_event_name = 'sessionStart'; conversation_id = 'u1'; workspace_roots = @($repo) } | ConvertTo-Json -Compress
-  Has (Run 'cmd.exe' "/C `"$cursor`"" $chat) $rule 'Cursor in cmd restores the rule'
-  Has (Run 'powershell' "-NoProfile -Command `"$cursor`"" $chat) $rule 'Cursor in PowerShell restores the rule'
+  $cursor = (Get-Content -Raw "$env:USERPROFILE\.cursor\hooks.json" | ConvertFrom-Json).hooks.beforeSubmitPrompt[0].command
+  # A chat gets its memory once, with the first prompt.
+  function Prompt-Json($id) { @{ hook_event_name = 'beforeSubmitPrompt'; conversation_id = $id; cursor_version = '3.36.17'; workspace_roots = @($repo); prompt = 'hi' } | ConvertTo-Json -Compress }
+  Has (Run 'cmd.exe' "/C `"$cursor`"" (Prompt-Json 'u1')) $rule 'Cursor in cmd restores the rule'
+  Has (Run 'powershell' "-NoProfile -Command `"$cursor`"" (Prompt-Json 'u2')) $rule 'Cursor in PowerShell restores the rule'
 
   Step 'checkpoint and restore, with the command the packet names'
   function Bridge($hookOut) {
