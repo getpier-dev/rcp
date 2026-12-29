@@ -9,7 +9,10 @@
 //! Codex requires hooks to be reviewed and trusted (`/hooks`) unless they are managed
 //! or the run passes `--dangerously-bypass-hook-trust`. This binary never changes that.
 
-use rcp_core::adapter::{command_line, dispatch, exe_and_home, hooks_json, Shell, CODEX};
+use rcp_core::adapter::{add_tool_hook, command_line, dispatch, exe_and_home, hooks_json, Shell, CODEX};
+
+/// Codex's names for the tools that edit files and run commands.
+const TOOLS: &str = "apply_patch|Bash";
 
 fn main() {
     let args: Vec<String> = std::env::args().skip(1).collect();
@@ -20,6 +23,7 @@ fn main() {
         Some("settings") => {
             let (exe, home) = exe_and_home();
             let mut hooks = hooks_json(&command_line("hook", Shell::Any), &[]);
+            add_tool_hook(&mut hooks, TOOLS);
             if cfg!(windows) {
                 // Codex runs hooks in the user's shell there, PowerShell or cmd.
                 for group in hooks["hooks"].as_object_mut().unwrap().values_mut() {
@@ -36,6 +40,7 @@ fn main() {
             for ev in ["SessionStart", "UserPromptSubmit", "SubagentStart", "SubagentStop", "PreCompact", "PostCompact", "Stop", "SessionEnd"] {
                 println!("-c 'hooks.{ev}=[{{hooks=[{{type=\"command\",command=\"{cmd1}\",timeout=10}}]}}]' \\");
             }
+            println!("-c 'hooks.PostToolUse=[{{matcher=\"{TOOLS}\",hooks=[{{type=\"command\",command=\"{cmd1}\",timeout=10}}]}}]' \\");
             let sock = rcp_core::client::socket_path(std::path::Path::new(&home));
             println!(
                 "\n# Codex's sandbox blocks Unix sockets, so the model's `rcp-codex checkpoint` cannot reach RCP by default.\n\

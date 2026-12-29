@@ -11,11 +11,12 @@
 //!   so its packet goes in front of the task it is given. The call's id stands for the subagent,
 //!   as `subagentStop` doesn't say which one stopped.
 //!
-//! `postToolUse` also notes which files and commands a tool touched, for `recover`.
+//! `postToolUse` also notes which files and commands a tool touched, for `recover`, and asks for a
+//! checkpoint when edits have gone unsaved for long (`remind`).
 
 use super::hook::{self, print, s, Out};
-use super::state::{Pending, State};
-use super::{connect, journal, project_dir};
+use super::state::{Pending, State, RETRY_MS};
+use super::{connect, journal, project_dir, remind};
 use crate::client::Client;
 use crate::time::Clock;
 use serde_json::{json, Value};
@@ -24,9 +25,6 @@ pub const EVENTS: [&str; 8] = ["sessionStart", "beforeSubmitPrompt", "preToolUse
 
 /// The tool that starts a subagent.
 const TASK: &str = "Task";
-
-/// After the runtime failed to answer, tool calls don't try again for this long.
-const RETRY_MS: i64 = 30_000;
 
 /// `hooks.json`. The stop hook has its own guard against loops, so Cursor's count of five per
 /// conversation would only silence later reminders.
@@ -113,8 +111,14 @@ fn handle(event: &str, id: &str, input: &Value) -> Out {
     let now = Clock::System.now_ms();
     let task = event == "postToolUse" && s(input, "tool_name") == Some(TASK) && st.d.greeted;
     if event == "postToolUse" && st.d.greeted {
-        journal::note(id, s(input, "tool_name").unwrap_or(""), &input["tool_input"], outcome(input));
+        let (tool, args, how) = (s(input, "tool_name").unwrap_or(""), &input["tool_input"], outcome(input));
+        journal::note(id, tool, args, how);
+        if journal::edits(tool, args, how) {
+            remind::edited(&mut st.d, now);
+            st.save();
+        }
     }
+    let ask = event == "postToolUse" && remind::due(&st.d, now);
     // Cursor drops what this hook returns when the chat hasn't loaded yet, and RCP is usually faster
     // than that. So it only notes that the chat is new.
     if event == "sessionStart" {
@@ -126,7 +130,7 @@ fn handle(event: &str, id: &str, input: &Value) -> Out {
     }
     let with_prompt = event == "beforeSubmitPrompt" && takes_context_with_prompt(input);
     // Most tool calls have nothing to deliver and end here, without asking the runtime.
-    if !EVENTS.contains(&event) || (event == "postToolUse" && ((st.d.pending.is_none() && !task) || (now - st.d.down_at).abs() < RETRY_MS)) {
+    if !EVENTS.contains(&event) || (event == "postToolUse" && ((st.d.pending.is_none() && !task && !ask) || (now - st.d.down_at).abs() < RETRY_MS)) {
         return out;
     }
     let mut c = match connect() {
@@ -184,7 +188,11 @@ fn handle(event: &str, id: &str, input: &Value) -> Out {
                 let child = json!({"agent_id": call, "agent_type": input["tool_input"]["subagent_type"], "stop_hook_active": true});
                 hook::step(&mut c, "SubagentStop", &child, &mut Out::default());
             }
-            deliver(&mut c, &mut st, &mut inp, &mut out)
+            deliver(&mut c, &mut st, &mut inp, &mut out);
+            // One thing at a time: with a packet to read, it can wait for the next tool result.
+            if ask && out.context.is_empty() {
+                out.context.extend(remind::ask(&mut c, &mut st, &inp, now));
+            }
         }
         "preCompact" => {
             if hook::step(&mut c, "PreCompact", &inp, &mut out) && out.bound {
@@ -260,6 +268,9 @@ fn stop(c: &mut Client, st: &mut State, inp: &mut Value, input: &Value, out: &mu
     }
     let shown = out.block.take();
     hook::step(c, "Stop", inp, out);
+    if out.block.is_some() {
+        st.d.asked_at = Clock::System.now_ms();
+    }
     out.block = shown.or(out.block.take());
     st.d.nudged = out.block.is_some();
 }

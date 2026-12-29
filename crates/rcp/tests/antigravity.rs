@@ -252,3 +252,36 @@ fn unsaved_work_is_found_from_what_the_tools_did() {
     assert!(!next.contains("src/no.rs") && !next.contains("src/sub.rs") && !next.contains("hunter2"), "{next}");
     assert!(next.contains("`npm test` (failed)"), "{next}");
 }
+
+#[test]
+fn a_long_turn_is_asked_for_a_checkpoint_before_the_next_model_call() {
+    let h = H::new();
+    let ws = h.ws("repo");
+    h.bind(&ws);
+    let mut c = Chat::new(&h, &ws, "long");
+    let sid = sid_of(&c.say("go").unwrap());
+    let write = |c: &Chat| {
+        let v = json!({"toolCall": {"id": "1", "name": "write_file", "args": {"Path": ws.join("a.rs")}}, "error": ""});
+        assert_eq!(c.hook("PostToolUse", v), json!({}), "this hook can't add anything");
+    };
+    write(&c);
+    assert_eq!(c.call(), None);
+    h.minutes_pass("antigravity", "long", 31);
+    let ask = c.call().expect("asked");
+    assert!(ask.contains("31 minutes") && ask.contains("rcp-antigravity") && ask.contains(&sid), "{ask}");
+    write(&c);
+    assert_eq!(c.call(), None, "once");
+    h.now();
+    assert!(h.bridge_cmd(ANTIGRAVITY, &ws, &["checkpoint", "--session", &sid, "--goal", "g"]).0);
+    h.minutes_pass("antigravity", "long", 31);
+    assert_eq!(c.call(), None, "saved, and nothing changed since");
+    // A subagent isn't asked, and its edits aren't its parent's.
+    let mut kid = Chat::new(&h, &ws, "kid");
+    kid.root = "long".into();
+    kid.say("look").unwrap();
+    write(&kid);
+    h.minutes_pass("antigravity", "kid", 60);
+    assert_eq!(kid.call(), None);
+    assert_eq!(c.call(), None);
+    assert_eq!(h.asked(&sid), 1);
+}

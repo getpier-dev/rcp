@@ -198,6 +198,30 @@ impl H {
         ev["events"].as_array().unwrap().iter().filter_map(|e| e["kind"].as_str().map(String::from)).collect()
     }
 
+    /// Hooks go by the real clock, so let the runtime do so too, then make what the adapter noted
+    /// about a chat this many minutes older.
+    pub fn minutes_pass(&self, client: &str, chat: &str, minutes: i64) {
+        self.now();
+        let f = self.home.join("hooks").join(client).join(format!("{chat}.json"));
+        let mut v: Value = serde_json::from_str(&std::fs::read_to_string(&f).unwrap()).unwrap();
+        for k in ["unsaved_since", "edited_at", "asked_at"] {
+            if let Some(t) = v[k].as_i64().filter(|t| *t > 0) {
+                v[k] = json!(t - minutes * 60_000);
+            }
+        }
+        std::fs::write(&f, v.to_string()).unwrap();
+    }
+
+    /// Set the runtime's clock to the real time.
+    pub fn now(&self) {
+        self.set_time(&rcp_core::time::fmt_time(rcp_core::time::Clock::System.now_ms()));
+    }
+
+    /// How often a session was asked for a checkpoint.
+    pub fn asked(&self, sid: &str) -> usize {
+        self.kinds(sid).iter().filter(|k| *k == "nudge.checkpoint").count()
+    }
+
     pub fn rcp_session(&self, client: &str, ext: &str) -> Value {
         self.bridge().call("sessions/lookup", json!({"client": client, "external_id": ext})).unwrap()["session"].clone()
     }

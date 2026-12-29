@@ -3,7 +3,7 @@
 //! JSON event and does what the answer says. All decisions are made here.
 //!
 //! The plugin's events: `prompt` (a new message), `step` (before a model call), `tool` (one
-//! finished), `compacting`, `idle`, `error` and `deleted`. The answer has any of
+//! finished; the answer may ask for a checkpoint), `compacting`, `idle`, `error` and `deleted`. The answer has any of
 //!   bound     the session belongs to a bound project; until then the plugin sends little else
 //!   waiting   something is still to be shown, so ask again before the next model call
 //!   packet    a full packet, which takes the place of an earlier one
@@ -15,12 +15,10 @@
 
 use super::hook::{self, print, s, Out};
 use super::journal;
-use super::state::{Pending, State};
-use super::{connect, exe_and_home};
+use super::state::{Pending, State, RETRY_MS};
+use super::{connect, exe_and_home, remind};
 use crate::time::Clock;
 use serde_json::{json, Value};
-
-const RETRY_MS: i64 = 30_000;
 
 /// Marks the plugin file as RCP's, so setup never replaces or deletes someone else's.
 pub const MARK: &str = "// RCP plugin for OpenCode, written by `rcp setup opencode`.";
@@ -58,18 +56,36 @@ fn handle(event: &str, id: &str, input: &Value) -> Answer {
     let mut st = State::open(id);
     a.bound = st.d.greeted;
     a.waiting = st.d.pending.is_some();
+    let now = Clock::System.now_ms();
     if event == "tool" {
         // A subagent's edits aren't its parent's to report, and its own session isn't recovered.
         if st.d.greeted && parent.is_none() {
-            journal::note(id, s(input, "tool").unwrap_or(""), &input["args"], match input["ok"].as_bool() {
+            let (tool, args) = (s(input, "tool").unwrap_or(""), &input["args"]);
+            let how = match input["ok"].as_bool() {
                 Some(true) => journal::Result::Worked,
                 Some(false) => journal::Result::Failed,
                 None => journal::Result::Unclear,
-            });
+            };
+            journal::note(id, tool, args, how);
+            let edit = journal::edits(tool, args, how);
+            if edit {
+                remind::edited(&mut st.d, now);
+            }
+            if st.d.pending.is_none() && remind::due(&st.d, now) {
+                let session = json!({"session_id": id, "cwd": input["cwd"]});
+                match connect() {
+                    Ok(mut c) => a.context = remind::ask(&mut c, &mut st, &session, now),
+                    Err(_) => {
+                        st.d.down_at = now;
+                        st.save();
+                    }
+                }
+            } else if edit {
+                st.save();
+            }
         }
         return a;
     }
-    let now = Clock::System.now_ms();
     let prompt = event == "prompt";
     if prompt {
         st.d.nudged = false;
@@ -159,6 +175,9 @@ fn handle(event: &str, id: &str, input: &Value) -> Answer {
                 hook::step(&mut c, "SubagentStop", &inp, &mut out);
             } else {
                 hook::step(&mut c, "Stop", &inp, &mut out);
+                if out.block.is_some() {
+                    st.d.asked_at = now;
+                }
             }
             a.followup = out.block;
             st.d.nudged = a.followup.is_some();

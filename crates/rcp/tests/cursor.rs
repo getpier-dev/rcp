@@ -286,3 +286,29 @@ fn unsaved_work_is_found_from_what_the_tools_did() {
     let notes = std::fs::read_to_string(h.home.join(format!("journal/cursor/{CHAT}.jsonl"))).unwrap();
     assert!(!notes.contains("hunter2"), "{notes}");
 }
+
+#[test]
+fn a_long_turn_is_asked_for_a_checkpoint_with_a_tool_result() {
+    let h = H::new();
+    let ws = h.ws("repo");
+    h.bind(&ws);
+    let sid = sid_of(&start(&h, &ws).unwrap());
+    let write = || {
+        let v = json!({"tool_name": "Write", "tool_input": {"file_path": ws.join("a.rs")}, "tool_output": "{}", "tool_use_id": "t"});
+        h.hook_json(CURSOR, &ev("postToolUse", &ws, v))["additional_context"].as_str().map(String::from)
+    };
+    assert_eq!(write(), None);
+    h.minutes_pass("cursor", CHAT, 31);
+    // A packet that waits comes first, alone.
+    h.hook_json(CURSOR, &ev("preCompact", &ws, json!({"trigger": "auto"})));
+    let packet = tool(&h, &ws).unwrap();
+    assert!(packet.contains("session.compact") && !packet.contains("no checkpoint for"), "{packet}");
+    let ask = tool(&h, &ws).expect("asked");
+    assert!(ask.contains("31 minutes") && ask.contains("rcp-cursor") && ask.contains(&sid), "{ask}");
+    assert_eq!(write(), None, "once");
+    h.now();
+    assert!(h.bridge_cmd(CURSOR, &ws, &["checkpoint", "--session", &sid, "--goal", "g"]).0);
+    h.minutes_pass("cursor", CHAT, 31);
+    assert_eq!(tool(&h, &ws), None, "saved, and nothing changed since");
+    assert_eq!(h.asked(&sid), 1);
+}

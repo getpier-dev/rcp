@@ -65,13 +65,13 @@ async function prompt(s, text, agent) {
 
 // Only which file or command, never contents or output.
 async function tool(s, name, args, ok, files) {
-  if (!s.bound) return
+  if (!s.bound) return {}
   const { cwd } = await s.info
   const a = args && typeof args === "object" ? args : {}
   const at = (f) => resolve(cwd ?? "", f)
   const patch = String(a.patchText ?? a.patch ?? "")
   const named = [a.filePath, a.path, ...(files ?? []), ...Array.from(patch.matchAll(/^\*\*\* (?:Add File|Update File|Delete File|Move to): (.+)$/gm), (m) => m[1].trim())]
-  await send(s, "tool", {
+  return send(s, "tool", {
     tool: name,
     ok,
     args: { command: typeof a.command === "string" ? a.command : undefined, files: named.filter((f) => typeof f === "string" && f).map(at) },
@@ -157,7 +157,9 @@ async function server(ctx) {
       if (!s) return
       const m = output?.metadata ?? {}
       const ok = typeof m.exit === "number" ? m.exit === 0 : m.exit === undefined ? true : undefined
-      await tool(s, input.tool, input.args, ok, (Array.isArray(m.files) ? m.files : []).map((f) => f?.movePath ?? f?.filePath))
+      const r = await tool(s, input.tool, input.args, ok, (Array.isArray(m.files) ? m.files : []).map((f) => f?.movePath ?? f?.filePath))
+      // A request to save, for the model to read with the result.
+      if (r.context && typeof output?.output === "string") output.output += "\n\n" + r.context
     },
     event: async ({ event }) => {
       const p = event.properties ?? {}
@@ -221,7 +223,8 @@ async function setup(ctx) {
     s.agent = e.agent
     const exit = e.result?.output?.exitCode
     const ok = e.status === "error" ? false : e.input?.background === true ? undefined : typeof exit === "number" ? exit === 0 : true
-    await tool(s, e.tool, e.input, ok)
+    // A request to save goes in before the next model call.
+    keep(s, await tool(s, e.tool, e.input, ok))
   })
 
   const stop = new AbortController()

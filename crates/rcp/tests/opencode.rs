@@ -174,6 +174,39 @@ fn broken_input_is_answered_quietly() {
     }
 }
 
+#[test]
+fn a_long_turn_is_asked_for_a_checkpoint_with_a_tool_result() {
+    let h = H::new();
+    let ws = h.ws("repo");
+    h.bind(&ws);
+    let sid = sid_of(text(&prompt(&h, &ws, "go", true), "packet"));
+    let tool = |extra: Value| {
+        let mut v = json!({"tool": "write", "args": {"files": [ws.join("a.rs")]}, "ok": true});
+        v.as_object_mut().unwrap().extend(extra.as_object().unwrap().clone());
+        ev(&h, "tool", &ws, v)["context"].clone()
+    };
+    let bash = json!({"tool": "bash", "args": {"command": "ls"}});
+    assert_eq!(tool(json!({})), json!(null));
+    h.minutes_pass("opencode", CHAT, 31);
+    let ask = tool(bash.clone());
+    let ask = ask.as_str().expect("asked");
+    assert!(ask.contains("31 minutes") && ask.contains("rcp-opencode") && ask.contains(&sid), "{ask}");
+    assert_eq!(tool(json!({})), json!(null), "once");
+    h.now();
+    assert!(h.bridge_cmd(OPENCODE, &ws, &["checkpoint", "--session", &sid, "--goal", "g"]).0);
+    h.minutes_pass("opencode", CHAT, 31);
+    assert_eq!(tool(bash), json!(null), "saved, and nothing changed since");
+    // A subagent isn't asked.
+    let child = json!({"session_id": "ses_child", "parent_id": CHAT});
+    let mut p = child.clone();
+    p["prompt"] = json!("look");
+    ev(&h, "prompt", &ws, p);
+    assert_eq!(tool(child.clone()), json!(null));
+    h.minutes_pass("opencode", "ses_child", 60);
+    assert_eq!(tool(child), json!(null));
+    assert_eq!(h.asked(&sid), 1);
+}
+
 /// The plugin, loaded by Node with stand-ins for both versions' APIs. Skipped without Node,
 /// except in CI, where it must run.
 #[test]
