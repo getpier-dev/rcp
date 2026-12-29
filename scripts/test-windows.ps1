@@ -67,7 +67,9 @@ try {
   [IO.File]::WriteAllText($claude, $mine)
   $pathBefore = [Environment]::GetEnvironmentVariable('Path', 'User')
   Install   # nothing named, so it also changes PATH
-  Install codex cursor antigravity
+  Install codex cursor antigravity opencode
+  $plugin = Join-Path $env:USERPROFILE '.config\opencode\plugins\rcp.js'
+  Check (Test-Path $plugin) "OpenCode's plugin is there"
   Check (@(Rcpd).Count -eq 1) 'one rcpd runs'
   Check ("$([Environment]::GetEnvironmentVariable('Path', 'User'))".Split(';') -contains $dir) 'the folder is on PATH'
   $run = 'HKCU:\Software\Microsoft\Windows\CurrentVersion\Run'
@@ -92,10 +94,11 @@ try {
   $inPs = Run 'powershell' "-NoProfile -Command `"$codex`"" (Start-Json 'x1')
   Has $inPs $rule 'Codex in PowerShell restores the rule'
   Has (Run 'cmd.exe' "/C `"$codex`"" (Start-Json 'x2')) $rule 'Codex in cmd restores the rule'
-  $cursor = (Get-Content -Raw "$env:USERPROFILE\.cursor\hooks.json" | ConvertFrom-Json).hooks.sessionStart[0].command
-  $chat = @{ hook_event_name = 'sessionStart'; conversation_id = 'u1'; workspace_roots = @($repo) } | ConvertTo-Json -Compress
-  Has (Run 'cmd.exe' "/C `"$cursor`"" $chat) $rule 'Cursor in cmd restores the rule'
-  Has (Run 'powershell' "-NoProfile -Command `"$cursor`"" $chat) $rule 'Cursor in PowerShell restores the rule'
+  $cursor = (Get-Content -Raw "$env:USERPROFILE\.cursor\hooks.json" | ConvertFrom-Json).hooks.beforeSubmitPrompt[0].command
+  # A chat gets its memory once, with the first prompt.
+  function Prompt-Json($id) { @{ hook_event_name = 'beforeSubmitPrompt'; conversation_id = $id; cursor_version = '3.36.17'; workspace_roots = @($repo); prompt = 'hi' } | ConvertTo-Json -Compress }
+  Has (Run 'cmd.exe' "/C `"$cursor`"" (Prompt-Json 'u1')) $rule 'Cursor in cmd restores the rule'
+  Has (Run 'powershell' "-NoProfile -Command `"$cursor`"" (Prompt-Json 'u2')) $rule 'Cursor in PowerShell restores the rule'
 
   Step 'checkpoint and restore, with the command the packet names'
   function Bridge($hookOut) {
@@ -175,6 +178,7 @@ try {
     if ($text -match 'rcp') { Write-Host $text }
     Check ($text -notmatch 'rcp') "nothing of RCP is left in $f"
   }
+  Check (-not (Test-Path $plugin)) "OpenCode's plugin is gone"
   Write-Host "`nAll passed." -ForegroundColor Green
 } catch {
   Write-Host "$_" -ForegroundColor Red

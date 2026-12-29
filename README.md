@@ -12,8 +12,9 @@
 [![Platforms](https://img.shields.io/badge/platform-macOS%20%7C%20Linux%20%7C%20Windows-lightgrey.svg)](#install)
 [![Claude Code](https://img.shields.io/badge/Claude%20Code-adapter-d97757.svg)](#claude-code)
 [![Codex CLI](https://img.shields.io/badge/Codex%20CLI-adapter-10a37f.svg)](#codex-cli)
-[![Cursor](https://img.shields.io/badge/Cursor-preview-555555.svg)](#cursor)
-[![Antigravity](https://img.shields.io/badge/Antigravity-preview-4285f4.svg)](#antigravity)
+[![Cursor](https://img.shields.io/badge/Cursor-adapter-555555.svg)](#cursor)
+[![Antigravity](https://img.shields.io/badge/Antigravity-adapter-4285f4.svg)](#antigravity)
+[![OpenCode](https://img.shields.io/badge/OpenCode-adapter-211e1e.svg)](#opencode)
 [![No MCP](https://img.shields.io/badge/MCP-not%20required-success.svg)](#how-it-works)
 
 [Spec](SPEC.md) · [Schema](schemas/rcp-0.1.schema.json) · [Contributing](CONTRIBUTING.md) · [Security](SECURITY.md)
@@ -50,7 +51,7 @@ restart, to a delegated agent before it starts, at handoff, and across tools.
 - **Honest about gaps.** A missing reason stays `null`. An outage, an unlinked child
   or a usage limit that cut a session off is reported, never papered over.
 - **Fast.** About 3 ms per hook including process spawn.
-- **Works across tools.** Claude Code, Codex CLI, Cursor and Antigravity share the same records.
+- **Works across tools.** Claude Code, Codex CLI, Cursor, Antigravity and OpenCode share the same records.
 
 ## Three kinds of record
 
@@ -73,13 +74,13 @@ flowchart LR
       D[(rcpd<br/>SQLite)]
       A1[rcp-claude hook] <-- JSON-RPC over Unix socket --> D
       A2[rcp-codex hook] <-- JSON-RPC over Unix socket --> D
-      A3[rcp-cursor / rcp-antigravity hook] <-- JSON-RPC over Unix socket --> D
+      A3[rcp-cursor / rcp-antigravity / rcp-opencode hook] <-- JSON-RPC over Unix socket --> D
     end
     CC[Claude Code] -- "SessionStart / SubagentStart / prompt" --> A1
     A1 -- "&lt;rcp-memory&gt; context" --> CC
     CX[Codex CLI] -- same hooks --> A2
     A2 -- "&lt;rcp-memory&gt; context" --> CX
-    CA[Cursor, Antigravity] -- their own hooks --> A3
+    CA[Cursor, Antigravity, OpenCode] -- their own hooks --> A3
     A3 -- "&lt;rcp-memory&gt; context" --> CA
     CC -. "rcp-claude checkpoint" .-> D
     CX -. "rcp-codex checkpoint" .-> D
@@ -113,12 +114,13 @@ script first, open [scripts/install.sh](scripts/install.sh) or
 [scripts/install.ps1](scripts/install.ps1), which also shows how to name apps on Windows.
 
 You get `rcpd` (runtime), `rcp` (your CLI), `rcp-claude`, `rcp-codex`, `rcp-cursor`,
-`rcp-antigravity` (adapters) and `rcp-probe` (reference client).
+`rcp-antigravity`, `rcp-opencode` (adapters) and `rcp-probe` (reference client).
 
 `rcp setup` links the binaries into `~/.local/bin` and keeps `rcpd` running at login (a LaunchAgent on
 macOS, a systemd user service on Linux). It also adds the hooks for each app it finds
 (`~/.claude/settings.json`, `~/.codex/hooks.json`, `~/.cursor/hooks.json`,
-`~/.gemini/config/hooks.json`), keeping your own and saving a `.rcp-backup` copy first. Codex still asks you
+`~/.gemini/config/hooks.json`), keeping your own and saving a `.rcp-backup` copy first. OpenCode gets a
+plugin instead, in a file of its own (`~/.config/opencode/plugins/rcp.js`). Codex still asks you
 to trust new hooks (`/hooks`). `rcp setup remove` undoes all of it. Then bind each repo:
 `rcp project bind .`
 
@@ -147,7 +149,7 @@ Needs stable Rust.
 ```bash
 git clone https://github.com/getpier-dev/rcp && cd rcp
 cargo build --release --workspace --locked
-./target/release/rcp setup        # or: rcp setup claude | codex | cursor | antigravity | service
+./target/release/rcp setup        # or: rcp setup claude | codex | cursor | antigravity | opencode | service
 ```
 
 The hooks point at this folder, so keep it. The installer above moves them to its own copy.
@@ -176,12 +178,12 @@ reads the same state as a separate client.
 |---|---|---|---|---|---|---|
 | Claude Code | 2.1.337 | ✅ hooks | ✅ shell bridge | ✅ scoped, own identity | ✅ `SessionStart(compact)` | ✅ `StopFailure` + opt-in status line |
 | Codex CLI | 0.167.0 | ✅ hooks | ✅ with the printed sandbox profile | ✅ scoped, own identity | ✅ auto-compaction | ✅ rollout `rate_limits` |
-| Cursor (preview) | not yet run live | hooks, from Cursor's docs | shell bridge, outside the sandbox | ➖ no hook reaches them | with the next tool result | ➖ not exposed |
-| Antigravity (preview) | 2.43.1 on macOS (rules, saving, restore in a new chat and the reminder run live; restore after a compaction only replayed from its logs) | hooks | shell bridge, outside the sandbox | scoped, own identity | before the next model call | ➖ not exposed |
+| OpenCode | 1.19.6 and 2.6.7 on macOS, with a scripted local model | ✅ plugin | ✅ shell bridge | ✅ scoped, own identity | ✅ with the next model call | ✅ failed turns only |
+| Antigravity | 2.43.1 on macOS | ✅ hooks | ✅ shell bridge, outside the sandbox | ✅ scoped, own identity | ✅ before the next model call | ➖ not exposed |
+| Cursor | 3.36.17 on macOS; compaction by tests only | ✅ hooks | ✅ shell bridge, outside the sandbox | ✅ scoped, own identity, in front of the task they are given | ✅ with the next tool result | ➖ not exposed |
 
 Support is claimed only for the versions tested. On Windows, CI installs RCP and runs its hooks,
-saving, restore and sync on a real machine, but no agent app has been run there yet. A preview
-adapter passes its tests, but part of it hasn't been confirmed in the running app yet; the table says which. Each client's boundary is
+saving, restore and sync on a real machine, but no agent app has been run there yet. Each client's boundary is
 documented below; please [open an issue](https://github.com/getpier-dev/rcp/issues/new/choose)
 to request another client.
 
@@ -245,28 +247,30 @@ sandbox permission profile. It never trusts hooks for you.
 ### Cursor
 
 `rcp setup cursor` adds the hooks to `~/.cursor/hooks.json`; `rcp-cursor settings` only prints them.
+Recent versions of the Cursor app are called Grok Build. They read the same file.
 
 | Cursor hook | RCP action |
 |---|---|
-| `sessionStart` | register the chat (its `conversation_id`), inject the packet as `additional_context` |
-| `beforeSubmitPrompt` | record the turn. This hook can't add context, so a changed rule or a `handoff` is queued |
-| `postToolUse`, `postToolUseFailure` | inject what is queued. With nothing queued it returns without asking `rcpd` |
+| `sessionStart` | note that the chat is new. Cursor can lose what this hook returns, so nothing is injected here |
+| `beforeSubmitPrompt` | register the chat (its `conversation_id`) and record the turn. The first prompt gets the packet as `additional_context`, later ones only a changed rule or a `handoff`. Before Cursor 3.36 these are queued |
+| `postToolUse`, `postToolUseFailure` | note the file or command for [recovery](#work-that-was-never-saved), then inject what is queued. With nothing queued it returns without asking `rcpd` |
+| `preToolUse` (only `Task`, which starts a subagent) | link the subagent and put its packet in front of the task it is given (`updated_input`). It never answers whether the tool may run |
 | `preCompact` | record it and queue a full packet |
 | `stop` | flush the opt-in sink; ask once for a checkpoint after N turns (`RCP_CURSOR_NUDGE_TURNS`), and again after N more, or show the commitments of a handoff that used no tool, as `followup_message` |
 
 **Boundaries:**
 
-* **Late by one tool call.** After a compaction, or when you revise a rule mid-chat, the model
-  sees it with its next tool result. A turn without tools doesn't get it.
-* **Subagents** get no packet: `subagentStart` can only allow or deny, and `subagentStop` doesn't
-  say which one stopped.
+* **Late by one tool call.** After a compaction the model gets its packet with its next tool
+  result, or with your next prompt if it used no tool. Before Cursor 3.36, everything waits for a tool result.
+* **Subagents** get their packet once, when they start, as part of their task. No hook reaches them
+  after a compaction of their own, and nothing says when one left in the background finishes.
 * **Claude Code's hooks.** Cursor also runs the hooks in `~/.claude/settings.json`. `rcp-claude`
   recognises Cursor and leaves those chats to `rcp-cursor`, so set up both.
 * **Terminal app.** Cursor's terminal app reads the same file but ignores what these hooks
   print, so nothing can be restored there.
 * **Sandbox:** Cursor's command sandbox blocks the socket. The packet tells the model to run
-  the command again outside it, which you approve. Allowlist the path `rcp setup cursor` prints to
-  stop being asked.
+  the command again outside it. Depending on your settings, Cursor asks you first; allowlist the
+  path `rcp setup cursor` prints to stop being asked.
 
 ### Antigravity
 
@@ -276,6 +280,7 @@ app, its CLI and its IDE share; `rcp-antigravity settings` only prints it.
 | Antigravity hook | RCP action |
 |---|---|
 | `PreInvocation` (before every model call) | first call: register the chat (its `conversationId`) and inject the packet with `injectSteps`. New prompt: record the turn, inject only changes, or everything on `handoff`. After a compaction: inject the full packet. Otherwise return without asking `rcpd` |
+| `PostToolUse` | note the file or command for [recovery](#work-that-was-never-saved); it adds nothing to the chat |
 | `Stop` | flush the opt-in sink; ask once for a checkpoint after N turns (`RCP_ANTIGRAVITY_NUDGE_TURNS`), and again after N more, with `decision: continue`; record a turn that ended in an error |
 
 **Boundaries:**
@@ -290,8 +295,34 @@ app, its CLI and its IDE share; `rcp-antigravity settings` only prints it.
   `rcp setup antigravity` prints under Settings > Permissions. On Windows Antigravity only matches
   whole commands, so it asks each time.
 
-Both adapters keep one small file per chat under `$RCP_HOME/hooks/` with what is still to be shown.
-It holds no prompt text and no memory.
+### OpenCode
+
+`rcp setup opencode` writes a plugin to `~/.config/opencode/plugins/rcp.js`, which OpenCode 1
+(1.18.29 or newer) and OpenCode 2 both load; `rcp-opencode settings` only prints it. The plugin holds
+no logic about memory: it passes each event to `rcp-opencode` and hands the answer to OpenCode. Setup
+never replaces a plugin of that name that isn't RCP's.
+
+| When | OpenCode 1 | OpenCode 2 |
+|---|---|---|
+| A session or subagent starts, or is opened again | the packet is part of the system prompt of every call | the packet is added to the conversation before the next model call |
+| You revise a rule, or say `handoff` | added to your message as a part of its own | added before the next model call |
+| After a compaction | a fresh packet replaces the one in the system prompt | the full packet, before the next model call |
+| A turn ends | ask once for a checkpoint after N turns (`RCP_OPENCODE_NUDGE_TURNS`), and again after N more | the same, and also of a subagent before it hands back |
+| A turn dies on an error | recorded; 429 and 402 count as a usage limit | the same |
+| You delete the session | its notes for recovery are deleted | the same |
+
+**Boundaries:**
+
+* **`opencode run` in OpenCode 1** exits as soon as the answer is there, so the reminder to save can't run.
+* **Subagents in OpenCode 1** have already handed their answer back when RCP hears that they stopped, so
+  they aren't asked to save.
+* **Retries.** OpenCode 1 keeps trying after a rate limit instead of ending the turn, so RCP hears of
+  it only when you stop it or it gives up.
+* **Usage figures** aren't available to plugins, so there is no warning before a limit.
+* **OpenCode 2** marks the hooks for a step and for a finished turn as experimental, so they may change.
+
+The Cursor, Antigravity and OpenCode adapters keep one small file per chat under `$RCP_HOME/hooks/`
+with what is still to be shown. It holds no prompt text and no memory.
 
 ## Sync with Pier (optional)
 
@@ -341,13 +372,14 @@ What the adapter does:
 ## Work that was never saved
 
 A limit, a crash or a closed window can stop an agent before it checkpoints. Claude Code and
-Codex keep a log of each session on your computer, and RCP reads the end of it to leave the
-next agent the facts:
+Codex keep a log of each session on your computer, and RCP reads the end of it. For Cursor,
+Antigravity and OpenCode, RCP notes each finished tool call itself, in `$RCP_HOME/journal/`. From
+either, it leaves the next agent the facts:
 
 * the project files its edit tools changed,
 * the last commands it ran, and which failed. One whose result nobody saw says so: run in the
   background, never allowed to run, or in a line like `npm test | tail` that works either way,
-* what it was in the middle of, when the log shows no result for it.
+* what it was in the middle of, when the log shows no result for it (Claude Code and Codex only).
 
 They become a checkpoint marked `recovered`. The next session in the project gets it under
 "Work that was never saved", beside the last real checkpoint and never in place of it, until an
@@ -355,7 +387,9 @@ agent saves again. It says that it was found automatically and isn't verified.
 
 **What it leaves out.** Your messages, the agent's replies, command output, code and the log's
 path are never copied. Of a command only the tool and its subcommand are kept (`npm run build`,
-`git push`), and only for well-known tools, because arguments can hold keys. With Pier sync on,
+`git push`), and only for well-known tools, because arguments can hold keys. RCP's own notes hold no
+more than that either: file names, those command names, whether they worked, and when. They are
+readable only by you, and those left alone for 14 days are deleted when a new chat makes its first. With Pier sync on,
 Pier gets the same facts and nothing more. File names are part of them.
 
 **What it can't know.** Why something was done, whether it works, and files changed by shell
@@ -363,13 +397,13 @@ commands or subagents. A session that ended normally having edited nothing with 
 isn't recovered. Only the last 24 MB of a log is read; when that doesn't reach back to the last
 save, the checkpoint says so.
 
-**When it runs.** When a Claude Code turn dies on an error, when a Claude Code session ends, and
-when any session starts in the project: that one looks at sessions of the last seven days whose
-log has been quiet for ten minutes, or, for Codex, ended on a limit. Cursor and Antigravity
-sessions receive recovered work but their own isn't recovered yet.
+**When it runs.** When a turn dies on an error (not in Codex, which has no hook for it), when the app
+says that a session ended, and when any session starts in the project: that one looks at sessions of the last seven days whose log has been quiet for ten minutes,
+or, for Codex, ended on a limit.
 
-Turn it off with `RCP_CLAUDE_RECOVER=0` and `RCP_CODEX_RECOVER=0`. The path of that session's log
-isn't recorded either, so no other session can read it.
+Turn it off with `RCP_CLAUDE_RECOVER=0`, or the same with `CODEX`, `CURSOR`, `ANTIGRAVITY` or
+`OPENCODE`. Then nothing is noted, and the path of that session's log isn't recorded either, so no
+other session can read it.
 
 ## Security model
 
@@ -433,7 +467,7 @@ crates/rcp/            runtime library + binaries
   src/bin/rcp.rs         your CLI (user role)
   src/bin/rcp-claude/    Claude Code profile
   src/bin/rcp-codex.rs   Codex CLI profile
-  src/bin/rcp-cursor.rs, rcp-antigravity.rs
+  src/bin/rcp-cursor.rs, rcp-antigravity.rs, rcp-opencode.rs
   tests/                 end-to-end tests
 crates/rcp-probe/      independent minimal client written only from SPEC.md
 demo/                  live demos against the real CLIs

@@ -2,21 +2,23 @@
 //! camelCase fields, `injectSteps` to add context and `decision: continue` to go on after a stop.
 //! The app, its CLI and its IDE share the format and the global file.
 //!
-//! `PreInvocation` runs before every model call, and that one hook is enough. There is no event
+//! `PreInvocation` runs before every model call, and that one hook is enough to restore. There is no event
 //! for a prompt or a compaction, but the conversation's log, whose path every hook gets, has an
 //! entry for each (`USER_INPUT`, `CHECKPOINT`). RCP reads only what was added since the last
 //! call and only the entries' types. Injected steps stay in the conversation, so a packet goes
 //! in once per occasion, never on every call.
+//!
+//! `PostToolUse` only notes which files and commands a tool touched, for `recover`.
 
 use super::hook::{self, print, s, Out};
 use super::state::{Pending, State};
-use super::{connect, project_dir};
+use super::{connect, journal, project_dir};
 use crate::ids::fnv64;
 use crate::time::Clock;
 use serde_json::{json, Value};
 use std::io::{BufRead, BufReader, Seek, SeekFrom};
 
-pub const EVENTS: [&str; 2] = ["PreInvocation", "Stop"];
+pub const EVENTS: [&str; 3] = ["PreInvocation", "PostToolUse", "Stop"];
 /// Our group in `hooks.json`.
 pub const GROUP: &str = "rcp";
 
@@ -24,7 +26,8 @@ const RETRY_MS: i64 = 30_000;
 
 pub fn hooks_json(command: &str) -> Value {
     let one = json!([{"type": "command", "command": command, "timeout": 10}]);
-    json!({GROUP: {"PreInvocation": one, "Stop": one}})
+    // Tool events group their hooks by the tools they are for.
+    json!({GROUP: {"PreInvocation": one, "PostToolUse": [{"matcher": "*", "hooks": one}], "Stop": one}})
 }
 
 pub fn run(input: &Value) {
@@ -32,6 +35,11 @@ pub fn run(input: &Value) {
         print(&json!({}));
         return;
     };
+    if s(input, "hookEventName") == Some("PostToolUse") {
+        after_tool(id, input);
+        print(&json!({}));
+        return;
+    }
     // Versions before `hookEventName` existed: only Stop says why it stopped.
     let stop = s(input, "hookEventName").map_or(input.get("terminationReason").is_some(), |e| e == "Stop");
     if stop {
@@ -95,6 +103,37 @@ fn root<'a>(id: &str, input: &'a Value) -> Option<&'a str> {
 fn dirs(input: &Value) -> Vec<String> {
     let more = input["workspacePaths"].as_array().into_iter().flatten().filter_map(Value::as_str);
     s(input, "cwd").into_iter().chain(more).filter(|p| !p.is_empty()).map(String::from).collect()
+}
+
+/// Note what a tool changed, in case the session stops before it saves.
+fn after_tool(id: &str, input: &Value) {
+    // A subagent's work isn't its parent's to report.
+    if root(id, input).is_some() || !State::open(id).d.greeted {
+        return;
+    }
+    let call = &input["toolCall"];
+    journal::note(id, s(call, "name").unwrap_or(""), &call["args"], outcome(input));
+}
+
+/// `error` stays empty when a command fails. Only the first words of its result say so.
+fn outcome(input: &Value) -> journal::Result {
+    if s(input, "error").is_some() {
+        return journal::Result::Failed;
+    }
+    if s(&input["toolCall"], "name") != Some("run_command") {
+        return journal::Result::Worked;
+    }
+    match exit_code(s(input, "result").unwrap_or("")) {
+        Some(0) => journal::Result::Worked,
+        Some(_) => journal::Result::Failed,
+        // Still running, or never allowed to run.
+        None => journal::Result::Unclear,
+    }
+}
+
+fn exit_code(result: &str) -> Option<i64> {
+    let n = result.lines().next()?.strip_prefix("Command exited with code ")?;
+    n.trim_end().trim_end_matches('.').parse().ok()
 }
 
 fn before_model(id: &str, input: &Value) -> Out {
@@ -216,6 +255,14 @@ fn on_stop(id: &str, input: &Value) -> Out {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn a_commands_exit_code_is_in_the_first_line_of_its_result() {
+        assert_eq!(exit_code("Command exited with code 254.\n\nCommand output:\nnpm error"), Some(254));
+        assert_eq!(exit_code("Command exited with code 0."), Some(0));
+        assert_eq!(exit_code("Command is running in the background\nCommand exited with code 1."), None);
+        assert_eq!(exit_code(""), None);
+    }
 
     #[test]
     fn the_log_is_read_once_and_only_whole_lines() {

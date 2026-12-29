@@ -14,6 +14,7 @@ pub const HOOK: &str = env!("CARGO_BIN_EXE_rcp-claude");
 pub const CODEX: &str = env!("CARGO_BIN_EXE_rcp-codex");
 pub const CURSOR: &str = env!("CARGO_BIN_EXE_rcp-cursor");
 pub const ANTIGRAVITY: &str = env!("CARGO_BIN_EXE_rcp-antigravity");
+pub const OPENCODE: &str = env!("CARGO_BIN_EXE_rcp-opencode");
 pub const CLI: &str = env!("CARGO_BIN_EXE_rcp");
 
 pub struct H {

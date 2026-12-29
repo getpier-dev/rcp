@@ -1,6 +1,6 @@
 [package]
 name = "rcp"
-description = "Remember Context Protocol: local runtime, user CLI, and adapters for Claude Code, Codex, Cursor and Antigravity"
+description = "Remember Context Protocol: local runtime, user CLI, and adapters for Claude Code, Codex, Cursor, Antigravity and OpenCode"
 version.workspace = true
 edition.workspace = true
 license.workspace = true
@@ -36,6 +36,10 @@ path = "src/bin/rcp-cursor.rs"
 [[bin]]
 name = "rcp-antigravity"
 path = "src/bin/rcp-antigravity.rs"
+
+[[bin]]
+name = "rcp-opencode"
+path = "src/bin/rcp-opencode.rs"
 
 [dependencies]
 rusqlite = { version = "0.44", features = ["bundled"] }

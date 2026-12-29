@@ -46,7 +46,7 @@ required for most PRs.
 | `crates/rcp/src/store.rs` | SQLite implementation of every method |
 | `crates/rcp/src/server.rs` | socket server, roles, peer checks |
 | `crates/rcp/src/adapter/` | lifecycle adapters: shared behaviour in `hook.rs`, one translation file per app that needs it |
-| `crates/rcp/src/bin/` | `rcpd`, `rcpw` (Windows), `rcp`, `rcp-claude`, `rcp-codex`, `rcp-cursor`, `rcp-antigravity` |
+| `crates/rcp/src/bin/` | `rcpd`, `rcpw` (Windows), `rcp`, `rcp-claude`, `rcp-codex`, `rcp-cursor`, `rcp-antigravity`, `rcp-opencode` |
 | `crates/rcp-probe/` | independent client built only from the spec; keep it free of `rcp_core` |
 | `crates/rcp/tests/` | end-to-end behaviour tests |
 

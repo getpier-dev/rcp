@@ -1,5 +1,5 @@
 //! What an adapter must remember between two hook processes of one conversation, for apps whose
-//! hooks don't say it themselves (Cursor, Antigravity): what still has to be shown to the model,
+//! hooks don't say it themselves (Cursor, Antigravity, OpenCode): what still has to be shown to the model,
 //! and how far their log was read. It holds no prompt text and no memory, only positions.
 //!
 //! The file stays locked while a hook runs, so hooks of one conversation that run at the same
@@ -20,6 +20,8 @@ use std::time::{Duration, SystemTime};
 pub enum Pending {
     /// Only if the rules changed since the last packet.
     Turn,
+    /// A new session's first packet.
+    Start,
     /// The session's first packet: it started before RCP could reach it.
     Resume,
     Compact,
@@ -30,7 +32,7 @@ pub enum Pending {
 #[derive(Debug, Default, Serialize, Deserialize)]
 #[serde(default)]
 pub struct Data {
-    /// The model has had a full packet in this conversation.
+    /// The conversation is in a bound project, and the model has had a full packet or one is waiting.
     pub greeted: bool,
     pub pending: Option<Pending>,
     /// The last Stop asked for a checkpoint, so the next one must not.
@@ -63,12 +65,12 @@ impl State {
     /// Open and lock the state of one conversation. Without a usable file it still works for
     /// this one process.
     pub fn open(conversation: &str) -> State {
-        let safe: String = conversation.chars().filter(|c| c.is_ascii_alphanumeric() || matches!(c, '-' | '_')).take(128).collect();
+        let safe = safe(conversation);
         let dir = default_home().join("hooks").join(profile().client);
         let path = dir.join(format!("{safe}.json"));
         let _ = std::fs::create_dir_all(&dir);
         if !path.exists() {
-            prune(&dir);
+            prune(&dir, KEEP);
         }
         let Ok(mut file) = sys::private(OpenOptions::new().read(true).write(true).create(true).truncate(false)).open(&path) else {
             return State { file: None, d: Data::default() };
@@ -87,11 +89,16 @@ impl State {
     }
 }
 
+/// A conversation's id as a file name.
+pub(super) fn safe(conversation: &str) -> String {
+    conversation.chars().filter(|c| c.is_ascii_alphanumeric() || matches!(c, '-' | '_')).take(128).collect()
+}
+
 /// Forget conversations nobody touched for a while. One that comes back gets a full packet again.
-fn prune(dir: &Path) {
+pub(super) fn prune(dir: &Path, keep: Duration) {
     let now = SystemTime::now();
     for e in std::fs::read_dir(dir).into_iter().flatten().flatten() {
-        let old = e.metadata().and_then(|m| m.modified()).ok().and_then(|t| now.duration_since(t).ok()).is_some_and(|a| a > KEEP);
+        let old = e.metadata().and_then(|m| m.modified()).ok().and_then(|t| now.duration_since(t).ok()).is_some_and(|a| a > keep);
         if old {
             let _ = std::fs::remove_file(e.path());
         }
