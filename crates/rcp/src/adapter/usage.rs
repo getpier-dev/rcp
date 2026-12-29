@@ -80,6 +80,10 @@ fn window_name(minutes: i64) -> String {
 
 /// Codex rollout `rate_limits` object → Usage.
 pub fn from_codex_rate_limits(rl: &Value) -> Usage {
+    primary_windows(rl)
+}
+
+fn primary_windows(rl: &Value) -> Usage {
     let mut u = Usage::default();
     for k in ["primary", "secondary"] {
         let w = &rl[k];
@@ -94,6 +98,10 @@ pub fn from_codex_rate_limits(rl: &Value) -> Usage {
 
 /// Latest `rate_limits` in a Codex rollout. Reads only the file's tail.
 pub fn from_codex_rollout(path: &Path) -> Option<Usage> {
+    read_rollout(path)
+}
+
+fn read_rollout(path: &Path) -> Option<Usage> {
     let mut f = std::fs::File::open(path).ok()?;
     let len = f.metadata().ok()?.len();
     let start = len.saturating_sub(512 * 1024);
@@ -126,7 +134,7 @@ pub fn from_claude_rate_limits(rl: &Value) -> Usage {
 }
 
 fn cache_path(client: &str, external_session: &str) -> PathBuf {
-    let safe: String = external_session.chars().filter(|c| c.is_ascii_alphanumeric() || *c == '-' || *c == '_').collect();
+    let safe = super::state::safe(external_session);
     default_home().join("usage").join(client).join(format!("{safe}.json"))
 }
 
@@ -157,11 +165,19 @@ pub fn cache_read(client: &str, external_session: &str, now_ms: i64, max_age_ms:
 /// Current usage for a hook input, from whatever this CLI exposes.
 pub fn for_hook(client: &str, input: &Value, now_ms: i64) -> Option<Usage> {
     if let Some(rl) = input.get("rate_limits").filter(|v| v.is_object()) {
-        return Some(from_claude_rate_limits(rl)); // future-proof: a CLI that passes them directly
+        if rl.get("primary").is_none() && rl.get("secondary").is_none() {
+            let mut u = from_claude_rate_limits(rl);
+            u.windows.retain(|w| w.resets_at.is_none_or(|t| t > now_ms / 1000));
+            return Some(u);
+        }
     }
     if client == "codex" {
-        let tp = input.get("transcript_path").and_then(Value::as_str)?;
-        let mut u = from_codex_rollout(Path::new(tp))?;
+        let mut u = if let Some(rl) = input.get("rate_limits").filter(|v| v.is_object()) {
+            primary_windows(rl)
+        } else {
+            let tp = input.get("transcript_path").and_then(Value::as_str)?;
+            read_rollout(Path::new(tp))?
+        };
         // A snapshot from before a window reset says nothing about now.
         let fullest = u.highest().map(|w| w.used_percent);
         u.windows.retain(|w| w.resets_at.is_none_or(|t| t * 1000 > now_ms));

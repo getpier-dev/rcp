@@ -151,7 +151,12 @@ fn before_model(id: &str, input: &Value) -> Out {
     let first = st.d.prompt.is_none();
     let prompt = s(input, "lastUserInput").unwrap_or("");
     let hash = fnv64(prompt.as_bytes());
-    let log = s(input, "transcriptPath").and_then(|p| read_log(p, st.d.offset));
+    let log = s(input, "transcriptPath").and_then(|p| {
+        // A shorter transcript may already contain a replacement prompt.
+        let changed = st.d.prompt.is_some_and(|last| last != hash);
+        let rewind = changed && std::fs::metadata(p).is_ok_and(|m| m.len() < st.d.offset);
+        read_log(p, if rewind { 0 } else { st.d.offset })
+    });
     let new_prompt = first || st.d.prompt != Some(hash) || log.as_ref().is_some_and(|n| n.prompts > 0);
     if !first && log.as_ref().is_some_and(|n| n.compactions > 0) && st.d.greeted {
         st.d.queue(Pending::Compact);

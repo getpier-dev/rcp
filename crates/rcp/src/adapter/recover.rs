@@ -317,7 +317,7 @@ fn relative(p: &str, roots: &[PathBuf]) -> Option<String> {
         let real = path.ancestors().skip(1).find_map(|a| Some(crate::sys::canonicalize(a).ok()?.join(path.strip_prefix(a).ok()?)));
         [Some(path.to_path_buf()), real].into_iter().flatten().find_map(|f| {
             let root = roots.iter().filter(|r| f.starts_with(r)).min_by_key(|r| r.components().count())?;
-            let git = f.ancestors().skip(1).take_while(|a| a.starts_with(root)).find(|a| a.join(".git").exists());
+            let git = f.ancestors().skip(1).take_while(|a| a.starts_with(root)).find(|a| a.join(".git").is_file());
             f.strip_prefix(git.unwrap_or(root)).ok().map(Path::to_path_buf)
         })?
     } else {
@@ -460,8 +460,7 @@ fn codex_line(v: &Value, at: i64, r: &mut Log) {
                 "CommandExecution" => {
                     let words: Vec<&str> = item["command"].as_array().into_iter().flatten().filter_map(Value::as_str).collect();
                     // `bash -lc "<script>"`: the script is what was run.
-                    let shell = words.len() > 2 && words[1].starts_with('-') && words[1].ends_with(['c', 'd']);
-                    let (names, clear) = named(&if shell { words[words.len() - 1].to_string() } else { words.join(" ") });
+                    let (names, clear) = argv_names(&words);
                     if !clear {
                         fine = Outcome::Unclear;
                     }
@@ -536,30 +535,58 @@ const THEN: [&str; 4] = ["run", "compose", "exec", "pr"];
 /// The commands in a shell line that are worth naming, without their arguments, and whether the
 /// line's own result says how they went: `npm test | tail` and `npm test; echo done` always work.
 pub(super) fn named(script: &str) -> (Vec<String>, bool) {
+    let (commands, certain) = split(script);
+    let (names, clear) = describe_commands(commands);
+    (names, clear && certain)
+}
+
+fn argv_names(words: &[&str]) -> (Vec<String>, bool) {
+    if let [program, option, script, ..] = words {
+        let exe = program.rsplit(['/', '\\']).next().unwrap_or("").to_ascii_lowercase();
+        let shell = exe.strip_suffix(".exe").unwrap_or(&exe);
+        if (matches!(shell, "sh" | "bash" | "zsh" | "dash" | "fish") && option.starts_with('-') && option.ends_with('c'))
+            || (matches!(shell, "pwsh" | "powershell") && option.eq_ignore_ascii_case("-command"))
+            || (shell == "cmd" && option.eq_ignore_ascii_case("/c")) {
+            return named(script);
+        }
+    }
+    describe_commands(vec![(words.iter().map(|w| w.to_string()).collect(), false)])
+}
+
+fn describe_commands(commands: Vec<(Vec<String>, bool)>) -> (Vec<String>, bool) {
     let mut out: Vec<String> = vec![];
     let mut clear = true;
     let mut hidden = false;
-    for (words, hides) in split(script) {
+    for (words, hides) in commands {
         // Something runs after a named command whatever that one returned.
         clear &= !hidden;
         // `KEY=value cmd`: the settings in front are not the command.
         let mut w = words.iter().skip_while(|w| w.contains('='));
         let Some(first) = w.next() else { continue };
         let tool = first.rsplit(['/', '\\']).next().unwrap_or("");
+        let lower = tool.to_ascii_lowercase();
+        let tool = if cfg!(windows) || [".cmd", ".bat", ".exe"].iter().any(|s| lower.ends_with(s)) { lower.as_str() } else { tool };
         let tool = tool.strip_suffix(".exe").or(tool.strip_suffix(".cmd")).or(tool.strip_suffix(".bat")).unwrap_or(tool);
         if !TOOLS.contains(&tool) {
             continue;
         }
         let mut name = tool.to_string();
         let mut sub = w.next();
-        while sub.is_some_and(|x| VALUED.contains(&x.as_str())) {
-            sub = w.nth(1);
+        while let Some(flag) = sub {
+            if VALUED.contains(&flag.as_str()) {
+                sub = w.nth(1);
+            } else if matches!(flag.as_str(), "--no-pager" | "--paginate") || flag.split_once('=').is_some_and(|(key, _)| VALUED.contains(&key)) {
+                sub = w.next();
+            } else {
+                break;
+            }
         }
         if tool.starts_with("python") && sub.is_some_and(|x| x == "-m") {
             sub = w.next();
         }
         if let Some(sub) = sub.filter(|x| plain(x)) {
-            if tool == "git" && LOOKS.contains(&sub.as_str()) {
+            let mutation = sub == "branch" && w.clone().any(|x| matches!(x.as_str(), "-D" | "-d" | "-m" | "-M" | "--delete" | "--move") || !x.starts_with('-'));
+            if tool == "git" && LOOKS.contains(&sub.as_str()) && !mutation {
                 continue;
             }
             name = format!("{name} {sub}");
@@ -585,8 +612,10 @@ fn plain(w: &str) -> bool {
 /// The words of each command in a shell line. Quotes keep a word together, so text inside them
 /// is never taken for a command. Stops at a heredoc: what follows is data. With each command:
 /// whether what comes next hides its result, which only `&&` doesn't.
-fn split(script: &str) -> Vec<(Vec<String>, bool)> {
-    let pipefail = script.contains("pipefail");
+type Commands = Vec<(Vec<String>, bool)>;
+fn split(script: &str) -> (Commands, bool) {
+    let mut certain = true;
+    let mut pipefail = false;
     let mut all: Vec<(Vec<String>, bool)> = vec![];
     let mut cmd: Vec<String> = vec![];
     let mut word = String::new();
@@ -601,6 +630,9 @@ fn split(script: &str) -> Vec<(Vec<String>, bool)> {
         match (quote, ch) {
             (Some('"') | None, '\\') => {
                 if let Some(n) = it.next() {
+                    if n == '\n' {
+                        continue;
+                    }
                     // On Windows it is part of a path.
                     word.push('\\');
                     word.push(n);
@@ -613,7 +645,14 @@ fn split(script: &str) -> Vec<(Vec<String>, bool)> {
                 quote = Some(ch);
                 word.push('"');
             }
-            (None, '<') if it.peek() == Some(&'<') => break,
+            (None, '<') if it.peek() == Some(&'<') => {
+                it.next();
+                if it.peek() != Some(&'<') {
+                    break;
+                }
+                it.next();
+                end_word(&mut word, &mut cmd);
+            },
             (None, '#') if word.is_empty() => {
                 while it.peek().is_some_and(|c| *c != '\n') {
                     it.next();
@@ -626,6 +665,12 @@ fn split(script: &str) -> Vec<(Vec<String>, bool)> {
                 let twice = matches!(ch, '&' | '|') && it.peek() == Some(&ch);
                 if twice {
                     it.next();
+                }
+                if cmd == ["set", "-o", "pipefail"] { pipefail = true; }
+                if cmd == ["set", "+o", "pipefail"] { pipefail = false; }
+                if (ch == '|' && twice) || (ch == '&' && !twice) {
+                    // A short circuit may skip the next command. Background success means launch only.
+                    certain = false;
                 }
                 let hides = !(ch == '&' && twice || ch == '|' && !twice && pipefail);
                 match all.last_mut() {
@@ -641,7 +686,7 @@ fn split(script: &str) -> Vec<(Vec<String>, bool)> {
     end_word(&mut word, &mut cmd);
     all.push((cmd, false));
     all.retain(|(c, _)| !c.is_empty());
-    all
+    (all, certain)
 }
 
 #[cfg(test)]
@@ -690,4 +735,21 @@ mod tests {
         assert!(!parse("claude-code", &text, true, parse_time("2026-12-01T10:00:00Z").unwrap()).cut, "what was read reaches back to the last save");
         assert!(!parse("claude-code", &line("2026-12-01T10:00:00Z"), false, since).cut);
     }
+}
+
+#[test]
+fn recovery_commands() {
+    assert_eq!(argv_names(&["echo","x; npm test"]).0, Vec::<String>::new());
+    assert_eq!(argv_names(&["sh","-c","cargo test","label"]).0, ["cargo test"]);
+    for cmd in ["echo pipefail; npm test | cat", "npm test &", "true || npm test"] {
+        assert!(!named(cmd).1);
+    }
+    assert_eq!(named("git branch -D obsolete").0, ["git branch"]);
+    assert!(named("git --no-pager diff").0.is_empty());
+    assert_eq!(named("cat <<< text; cargo test").0, ["cargo test"]);
+    assert_eq!(named("npm test && \\\n cargo test").0, ["npm test","cargo test"]);
+    assert_eq!(named(r"C:\Tools\NPM.CMD --prefix=dir test").0, ["npm test"]);
+    assert_ne!(super::state::safe("a.b"),super::state::safe("ab"));
+    let usage = super::usage::for_hook("claude", &json!({"rate_limits":{"five_hour":{"used_percentage":89,"resets_at":1}}}), 2000).unwrap();
+    assert!(usage.windows.is_empty());
 }

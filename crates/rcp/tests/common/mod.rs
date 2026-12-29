@@ -204,6 +204,9 @@ impl H {
         self.now();
         let f = self.home.join("hooks").join(client).join(format!("{chat}.json"));
         let mut v: Value = serde_json::from_str(&std::fs::read_to_string(&f).unwrap()).unwrap();
+        if let Some(times) = v["recent_edits"].as_array_mut() {
+            for t in times { *t = json!(t.as_i64().unwrap() - minutes * 60_000); }
+        }
         for k in ["unsaved_since", "edited_at", "asked_at"] {
             if let Some(t) = v[k].as_i64().filter(|t| *t > 0) {
                 v[k] = json!(t - minutes * 60_000);

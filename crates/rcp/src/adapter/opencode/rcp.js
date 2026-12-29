@@ -43,21 +43,37 @@ function track(sessions, id, cwd, look) {
   let s = sessions.get(id)
   if (!s) {
     s = { id, fresh: true, bound: false, waiting: false, queue: [], packet: "" }
-    s.info = look().then((i) => ({ parent: i?.parent, cwd: i?.cwd || cwd })).catch(() => ({ cwd }))
+    s.turn = 0
+    s.metadata = () => s.info ??= look().then((i) => ({ parent: i?.parent, cwd: i?.cwd || cwd })).catch(() => {
+      s.info = undefined
+      return { cwd }
+    })
     sessions.set(id, s)
   }
   return s
 }
 
 async function send(s, event, more) {
-  const { parent, cwd } = await s.info
+  const turn = s.turn
+  const { parent, cwd } = await s.metadata()
   const r = await ask({ event, session_id: s.id, parent_id: parent, cwd, ...more })
-  s.bound = r.bound === true
+  if (turn !== s.turn) return {}
+  if (typeof r?.bound !== "boolean") {
+    s.waiting = true
+    if (event === "prompt") s.fresh = true
+    return {}
+  }
+  if (!r.bound) {
+    s.packet = ""
+    s.queue.length = 0
+  }
+  s.bound = r.bound
   s.waiting = r.waiting === true
   return r
 }
 
 async function prompt(s, text, agent) {
+  s.turn++
   const fresh = s.fresh
   s.fresh = false
   return send(s, "prompt", { prompt: text, agent, fresh })
@@ -66,7 +82,7 @@ async function prompt(s, text, agent) {
 // Only which file or command, never contents or output.
 async function tool(s, name, args, ok, files) {
   if (!s.bound) return {}
-  const { cwd } = await s.info
+  const { cwd } = await s.metadata()
   const a = args && typeof args === "object" ? args : {}
   const at = (f) => resolve(cwd ?? "", f)
   const patch = String(a.patchText ?? a.patch ?? "")
@@ -93,11 +109,12 @@ async function server(ctx) {
   async function idle(s) {
     // OpenCode can say this twice for one turn, for example after an error.
     if (!s.bound || !s.working) return
+    const turn = s.turn
     s.working = false
-    const { parent } = await s.info
+    const { parent } = await s.metadata()
     // A subagent has already handed its answer back, so it can't be asked to go on.
     const { followup } = await send(s, "idle", { agent: s.agent, can_continue: !s.aborted && !parent })
-    if (!followup) return
+    if (!followup || turn !== s.turn) return
     s.nudge = followup
     await ctx.client.session.promptAsync({
       path: { id: s.id },
@@ -236,8 +253,13 @@ async function setup(ctx) {
       if (s.bound) await send(s, e.type === "session.deleted" ? "deleted" : "error", { status: e.data.error?.status })
     }
   }
-  events().catch(() => {})
-  return () => stop.abort()
+  let timer
+  const reconnect = async () => {
+    try { await events() } catch { /* transient disconnect */ }
+    if (!stop.signal.aborted) timer = setTimeout(reconnect, 1000)
+  }
+  void reconnect()
+  return () => { clearTimeout(timer); stop.abort() }
 }
 
 export default { id: "rcp", server, setup }

@@ -66,7 +66,7 @@ fn a_save_starts_the_time_again() {
 }
 
 #[test]
-fn edits_on_both_sides_of_a_save_count_from_the_save() {
+fn edits_count_from_first_edit_after_save() {
     let h = H::new();
     let (ws, sid) = open(&h);
     edit(&h, &ws);
@@ -79,7 +79,9 @@ fn edits_on_both_sides_of_a_save_count_from_the_save() {
     assert!(h.bridge_cmd(HOOK, &ws, &["checkpoint", "--session", &sid, "--goal", "two"]).0);
     h.minutes_pass("claude-code", CHAT, 15);
     ago(0);
-    assert!(edit(&h, &ws).unwrap().contains("35 minutes"));
+    assert_eq!(edit(&h, &ws), None, "only 15 minutes of edits");
+    h.minutes_pass("claude-code", CHAT, 16);
+    assert!(edit(&h, &ws).unwrap().contains("31 minutes"));
 }
 
 #[test]
