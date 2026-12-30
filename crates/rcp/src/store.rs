@@ -1568,6 +1568,16 @@ impl Store {
         }
         let s = Self::need_session(&tx, &a.session_id)?;
         let pid = s.project_id.ok_or_else(|| RpcError::new(code::UNBOUND, "session is not bound to a project; checkpoint not stored"))?;
+        // Keep old event IDs retryable, but never replace useful progress
+        // with an empty checkpoint that Pier would refuse to store.
+        if payload.goal.is_none()
+            && payload.decisions.as_deref().unwrap_or_default().is_empty()
+            && payload.tried.as_deref().unwrap_or_default().is_empty()
+            && [&payload.verified, &payload.unverified, &payload.next].iter().all(|items| items.as_deref().unwrap_or_default().is_empty())
+            && payload.recovered.as_ref().is_none_or(|r| r.files.is_empty())
+        {
+            return Err(RpcError::invalid_params("checkpoint needs progress"));
+        }
         let rev: i64 = tx.query_row("SELECT COALESCE(MAX(revision),0)+1 FROM checkpoints WHERE session_id=?1", [&s.id], |r| r.get(0))?;
         tx.execute(
             "INSERT INTO checkpoints(id, project_id, session_id, revision, payload_json, created_at) VALUES (?1,?2,?3,?4,?5,?6)",
