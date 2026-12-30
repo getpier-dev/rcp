@@ -784,7 +784,9 @@ impl Store {
         let s = Self::need_session(&tx, &a.session_id)?;
         let pid = s.project_id.ok_or_else(|| RpcError::new(code::UNBOUND, "session is not bound to a project"))?;
         let r = format!("rcpref_{}", crate::ids::new_secret());
-        let exp = now + ttl * 1000;
+        let exp = now.checked_add(ttl * 1000)
+            .filter(|v| crate::time::UTC_RANGE.contains(v))
+            .ok_or_else(|| RpcError::invalid_params("handoff expiration outside supported date range"))?;
         tx.execute(
             "INSERT INTO handoffs(ref, from_session_id, project_id, created_at, expires_at) VALUES (?1,?2,?3,?4,?5)",
             params![r, s.id, pid, now, exp],

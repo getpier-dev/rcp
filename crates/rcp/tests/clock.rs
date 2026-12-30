@@ -125,3 +125,24 @@ fn final_valid_tick_does_not_block_other_tasks() {
         1
     );
 }
+
+#[test]
+fn refuse_handoffs_with_unreadable_expiry() {
+    let h = H::new();
+    let path = h.ws("expiry");
+    h.bind(&path);
+    let mut c = h.bridge();
+    let session = c
+        .call(
+            "sessions/register",
+            json!({"client":"editor","external_id":"expiry","cwd":path}),
+        )
+        .unwrap();
+    h.set_time("9999-12-31T23:59:45Z");
+    assert!(c
+        .call(
+            "handoffs/create",
+            json!({"session_id":session["session"]["id"],"ttl_seconds":60})
+        )
+        .is_err());
+}

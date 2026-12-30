@@ -3,7 +3,7 @@ use super::*;
 // Recurrences must remain readable by the same four-digit year parser.
 fn next_tick(now: i64, delta: i64) -> Result<i64, RpcError> {
     now.checked_add(delta)
-        .filter(|v| (-62_167_219_200_000..=253_402_300_799_999).contains(v))
+        .filter(|v| crate::time::UTC_RANGE.contains(v))
         .ok_or_else(|| RpcError::invalid_params("next tick outside supported date range"))
 }
 
