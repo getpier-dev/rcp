@@ -61,3 +61,67 @@ fn five_minute_clock_survives_restart_and_coalesces_missed_ticks() {
     );
     assert_eq!(c.call("clock/list", args).unwrap()["tasks"], json!([]));
 }
+
+#[test]
+fn timer_refuses_a_due_date_outside_the_wire_format() {
+    let h = H::new();
+    let pid = h.bind(&h.ws("project"));
+    let mut c = h.bridge();
+    h.set_time("9999-12-31T23:59:59Z");
+    assert!(c
+        .call(
+            "clock/every",
+            json!({"project_id":pid,"every_seconds":1,"task":"tick"})
+        )
+        .is_err());
+}
+
+#[test]
+fn a_large_forward_jump_preserves_the_timer_on_error() {
+    let mut h = H::new();
+    let pid = h.bind(&h.ws("range"));
+    h.set_time("1969-12-31T23:59:00Z");
+    let mut c = h.bridge();
+    let args = json!({"project_id":pid});
+    c.call(
+        "clock/every",
+        json!({"project_id":pid,"every_seconds":1,"task":"tick"}),
+    )
+    .unwrap();
+    h.set_time(&i64::MAX.to_string());
+    assert!(c.call("clock/now", json!({})).is_err());
+    assert!(c.call("clock/take", args.clone()).is_err());
+    h.set_time("1970-01-01T00:00:00Z");
+    h.restart();
+    let mut c = h.bridge();
+    let got = c.call("clock/take", args).unwrap();
+    assert_eq!(got["tasks"][0]["task"], "tick");
+    assert_eq!(got["wait_ms"], 1000);
+}
+
+#[test]
+fn final_valid_tick_does_not_block_other_tasks() {
+    let h = H::new();
+    let pid = h.bind(&h.ws("last"));
+    let mut c = h.bridge();
+    h.set_time("9999-12-31T23:59:50Z");
+    for n in [1, 8] {
+        c.call(
+            "clock/every",
+            json!({"project_id":pid,"every_seconds":n,"task":"tick"}),
+        )
+        .unwrap();
+    }
+    h.set_time("9999-12-31T23:59:58Z");
+    let args = json!({"project_id":pid});
+    let got = c.call("clock/take", args.clone()).unwrap();
+    assert_eq!(got["tasks"].as_array().unwrap().len(), 2);
+    assert_eq!(got["wait_ms"], 1000);
+    assert_eq!(
+        c.call("clock/list", args).unwrap()["tasks"]
+            .as_array()
+            .unwrap()
+            .len(),
+        1
+    );
+}
