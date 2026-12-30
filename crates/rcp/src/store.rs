@@ -570,8 +570,19 @@ impl Store {
             if s.project_id.is_none() && s.parent_id.is_none() {
                 if let Some(cwd) = a.cwd.as_deref().or(s.cwd.as_deref()) {
                     if let Some((_, pid)) = Self::resolve_path(&tx, cwd)? {
-                        tx.execute("UPDATE sessions SET project_id=?1 WHERE id=?2", params![pid, s.id])?;
+                        // Unbound descendants were linked before the folder was
+                        // bound. They inherit that binding with their parent.
+                        tx.execute(
+                            "WITH RECURSIVE family(id) AS (
+                                SELECT ?2 UNION SELECT s.id FROM sessions s JOIN family f ON s.parent_id=f.id
+                                WHERE s.project_id IS NULL
+                            ) UPDATE sessions SET project_id=?1 WHERE id IN (SELECT id FROM family) AND project_id IS NULL",
+                            params![pid, s.id],
+                        )?;
                         s.project_id = Some(pid);
+                    }
+                    if s.cwd.as_deref() != Some(cwd) {
+                        tx.execute("UPDATE sessions SET cwd=?1 WHERE id=?2", params![cwd, s.id])?;
                     }
                 }
             }
@@ -1697,11 +1708,22 @@ impl Store {
         let a: P = p(params)?;
         validate_text(&a.kind, "kind", 128)?;
         let now = self.clock.now_ms();
-        let at = a.occurred_at.as_deref().and_then(parse_time).unwrap_or(now);
+        let at = match a.occurred_at {
+            Some(t) => parse_time(&t).ok_or_else(|| RpcError::invalid_params("invalid occurred_at"))?,
+            None => now,
+        };
         let tx = self.conn.transaction_with_behavior(TransactionBehavior::Immediate)?;
-        let pid = match &a.session_id {
-            Some(sid) => Self::need_session(&tx, sid)?.project_id,
-            None => a.project_id.clone(),
+        let pid = if let Some(sid) = &a.session_id {
+            let pid = Self::need_session(&tx, sid)?.project_id;
+            if a.project_id.is_some() && a.project_id != pid {
+                return Err(RpcError::invalid_params("project_id does not match session"));
+            }
+            pid
+        } else {
+            if let Some(id) = &a.project_id {
+                Self::project_json(&tx, id)?;
+            }
+            a.project_id
         };
         let detail = a.detail.map(|d| serde_json::to_string(&d)).transpose()?;
         if detail.as_ref().is_some_and(|d| d.len() > 16 * 1024) {
@@ -1722,23 +1744,34 @@ impl Store {
             project_id: Option<String>,
             session_id: Option<String>,
             limit: Option<i64>,
+            after_id: Option<i64>,
         }
         let a: P = p(params)?;
         if a.project_id.is_none() && a.session_id.is_none() {
             return Err(RpcError::invalid_params("project_id or session_id is required"));
         }
+        let limit = a.limit.unwrap_or(500).clamp(1, 5000);
+        let after = a.after_id.unwrap_or(0);
+        if after < 0 {
+            return Err(RpcError::invalid_params("after_id must be non-negative"));
+        }
         let mut stmt = self.conn.prepare_cached(
             "SELECT id, session_id, client, kind, gap, detail_json, occurred_at FROM events
-             WHERE (?1 IS NULL OR project_id=?1) AND (?2 IS NULL OR session_id=?2) ORDER BY id LIMIT ?3",
+             WHERE (?1 IS NULL OR project_id=?1) AND (?2 IS NULL OR session_id=?2) AND id > ?4 ORDER BY id LIMIT ?3",
         )?;
-        let v: Vec<Value> = stmt
-            .query_map(params![a.project_id, a.session_id, a.limit.unwrap_or(500).clamp(1, 5000)], |r| {
+        let mut v: Vec<Value> = stmt
+            .query_map(params![a.project_id, a.session_id, limit + 1, after], |r| {
                 let d: Option<String> = r.get(5)?;
                 Ok(json!({"id": r.get::<_, i64>(0)?, "session_id": r.get::<_, Option<String>>(1)?, "client": r.get::<_, String>(2)?,
                     "kind": r.get::<_, String>(3)?, "gap": r.get::<_, i64>(4)? == 1,
                     "detail": d.and_then(|d| serde_json::from_str::<Value>(&d).ok()), "occurred_at": fmt_time(r.get(6)?)}))
             })?
             .collect::<Result<_, _>>()?;
+        if v.len() > limit as usize {
+            v.pop();
+            let next = v.last().map(|event| &event["id"]);
+            return Ok(json!({"events": v, "next_after_id": next}));
+        }
         Ok(json!({"events": v}))
     }
 

@@ -299,6 +299,9 @@ checkpoint. Events of kind `turn` are counted: `sessions/get` returns
 `nudge.checkpoint` event), so an adapter can ask an agent to
 checkpoint at a natural boundary rather than relying on the user to prompt for
 it. `events/list` (`project_id` or `session_id`) returns the evidence in order.
+The default page contains up to 500 events. Set `limit` from 1 to 5000.
+When a response includes `next_after_id`, pass that value as `after_id`
+with the same filters to continue after the last returned event.
 
 ### sync/status, sync/flush, sync/pull
 
