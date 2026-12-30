@@ -1514,7 +1514,7 @@ impl Store {
         let a: P = p(params)?;
         validate_id(&a.event_id, "event_id")?;
         let mut payload = a.payload;
-        let default_src = if role == Role::User { "user_stated" } else { "agent_reported" };
+        let default_src = if payload.recovered.is_some() { "runtime_observed" } else if role == Role::User { "user_stated" } else { "agent_reported" };
         let check = |src: &mut Option<String>| -> Result<(), RpcError> {
             let v = src.get_or_insert_with(|| default_src.to_string());
             match (v.as_str(), role) {
@@ -1544,7 +1544,10 @@ impl Store {
             if parse_time(&r.through).is_none() {
                 return Err(RpcError::invalid_params("recovered.through must be an RFC 3339 time"));
             }
-            if r.files.len() > 100 || r.files.iter().any(|f| f.is_empty() || f.len() > 1000) {
+            if !matches!(r.reason.as_deref(), None | Some("work" | "stop-failure" | "session-end")) {
+                return Err(RpcError::invalid_params("unknown recovery reason"));
+            }
+            if r.files.len() > 100 || r.files.iter().any(|f| f.trim().is_empty() || f.len() > 1000) {
                 return Err(RpcError::invalid_params("recovered.files takes up to 100 paths"));
             }
         }
@@ -1624,9 +1627,11 @@ impl Store {
         let a: P = p(params)?;
         let limit = a.limit.unwrap_or(50).clamp(1, 1000);
         let ids: Vec<String> = match (&a.session_id, &a.project_id) {
-            (Some(s), _) => {
-                let mut st = self.conn.prepare_cached("SELECT id FROM checkpoints WHERE session_id=?1 ORDER BY revision DESC LIMIT ?2")?;
-                let v = st.query_map(params![s, limit], |r| r.get(0))?.collect::<Result<_, _>>()?;
+            (Some(s), project) => {
+                let mut st = self.conn.prepare_cached(
+                    "SELECT id FROM checkpoints WHERE session_id=?1 AND (?3 IS NULL OR project_id=?3) ORDER BY revision DESC LIMIT ?2",
+                )?;
+                let v = st.query_map(params![s, limit, project], |r| r.get(0))?.collect::<Result<_, _>>()?;
                 v
             }
             (None, Some(pj)) => {
