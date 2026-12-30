@@ -136,13 +136,20 @@ fn serve(stream: Stream, sh: &Shared) -> std::io::Result<()> {
         let started = Instant::now();
         let (id, method, result) = match serde_json::from_slice::<Value>(&line) {
             Err(e) => (Value::Null, String::new(), Err(RpcError::new(code::PARSE, e.to_string()))),
+            Ok(req) if req.get("jsonrpc").and_then(Value::as_str) != Some("2.0")
+                || req.get("id").is_some_and(|id| !(id.is_null() || id.is_string() || id.is_number())) =>
+            {
+                (Value::Null, String::new(), Err(RpcError::new(code::INVALID_REQUEST, "invalid request envelope")))
+            }
             Ok(req) => {
                 let id = req.get("id").cloned();
                 let method = req.get("method").and_then(Value::as_str).map(str::to_string);
                 let res = match (&method, req.get("jsonrpc").and_then(Value::as_str)) {
                     (Some(m), Some("2.0")) => {
                         let params = req.get("params").cloned().unwrap_or(Value::Null);
-                        if m == "rcp/hello" {
+                        if !params.is_null() && !params.is_object() && !params.is_array() {
+                            Err(RpcError::invalid_params("params must be structured"))
+                        } else if m == "rcp/hello" {
                             hello(params, sh, &mut role)
                         } else if m == "sync/flush" || m == "sync/pull" {
                             network(m, params, sh)

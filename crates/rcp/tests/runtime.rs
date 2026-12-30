@@ -110,3 +110,34 @@ fn many_clients_at_once_lose_nothing() {
     let l = h.bridge().call("checkpoints/list", json!({"project_id": pid, "limit": 1000})).unwrap();
     assert_eq!(l["checkpoints"].as_array().unwrap().len(), 160);
 }
+
+#[test]
+fn malformed_frames_get_a_reply_without_losing_the_next_request() {
+    let h = H::new();
+    let s = Stream::connect(std::path::Path::new(&h.sock())).unwrap();
+    s.set_read_timeout(Some(Duration::from_secs(3))).unwrap();
+    let mut w = s.try_clone().unwrap();
+    let mut r = BufReader::new(s);
+    for bad in [
+        json!({"jsonrpc":"2.0","id":[],"method":"clock/now"}),
+        json!({"jsonrpc":"1.0","method":"clock/now"}),
+        json!({"jsonrpc":"2.0","id":true,"method":"clock/now"}),
+    ] {
+        writeln!(w, "{bad}").unwrap();
+        writeln!(w, "{}", json!({"jsonrpc":"2.0","method":"clock/now"})).unwrap();
+        writeln!(w, "{}", json!({"jsonrpc":"2.0","id":"ok","method":"clock/now"})).unwrap();
+        for expected in [Value::Null,json!("ok")] {
+            let mut line = String::new();
+            r.read_line(&mut line).unwrap();
+            let v: Value = serde_json::from_str(&line).unwrap();
+            assert_eq!(v["id"], expected);
+            if expected.is_null() { assert_eq!(v["error"]["code"], -32600); }
+        }
+    }
+}
+
+#[test]
+fn parameterless_methods_do_not_accept_scalar_params() {
+    let h = H::new();
+    assert_eq!(err_kind(h.bridge().call("clock/now", json!(true)).unwrap_err()), "invalid_params");
+}

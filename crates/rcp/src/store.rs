@@ -570,8 +570,19 @@ impl Store {
             if s.project_id.is_none() && s.parent_id.is_none() {
                 if let Some(cwd) = a.cwd.as_deref().or(s.cwd.as_deref()) {
                     if let Some((_, pid)) = Self::resolve_path(&tx, cwd)? {
-                        tx.execute("UPDATE sessions SET project_id=?1 WHERE id=?2", params![pid, s.id])?;
+                        // Unbound descendants were linked before the folder was
+                        // bound. They inherit that binding with their parent.
+                        tx.execute(
+                            "WITH RECURSIVE family(id) AS (
+                                SELECT ?2 UNION SELECT s.id FROM sessions s JOIN family f ON s.parent_id=f.id
+                                WHERE s.project_id IS NULL
+                            ) UPDATE sessions SET project_id=?1 WHERE id IN (SELECT id FROM family) AND project_id IS NULL",
+                            params![pid, s.id],
+                        )?;
                         s.project_id = Some(pid);
+                    }
+                    if s.cwd.as_deref() != Some(cwd) {
+                        tx.execute("UPDATE sessions SET cwd=?1 WHERE id=?2", params![cwd, s.id])?;
                     }
                 }
             }
@@ -773,7 +784,9 @@ impl Store {
         let s = Self::need_session(&tx, &a.session_id)?;
         let pid = s.project_id.ok_or_else(|| RpcError::new(code::UNBOUND, "session is not bound to a project"))?;
         let r = format!("rcpref_{}", crate::ids::new_secret());
-        let exp = now + ttl * 1000;
+        let exp = now.checked_add(ttl * 1000)
+            .filter(|v| crate::time::UTC_RANGE.contains(v))
+            .ok_or_else(|| RpcError::invalid_params("handoff expiration outside supported date range"))?;
         tx.execute(
             "INSERT INTO handoffs(ref, from_session_id, project_id, created_at, expires_at) VALUES (?1,?2,?3,?4,?5)",
             params![r, s.id, pid, now, exp],
@@ -1501,7 +1514,7 @@ impl Store {
         let a: P = p(params)?;
         validate_id(&a.event_id, "event_id")?;
         let mut payload = a.payload;
-        let default_src = if role == Role::User { "user_stated" } else { "agent_reported" };
+        let default_src = if payload.recovered.is_some() { "runtime_observed" } else if role == Role::User { "user_stated" } else { "agent_reported" };
         let check = |src: &mut Option<String>| -> Result<(), RpcError> {
             let v = src.get_or_insert_with(|| default_src.to_string());
             match (v.as_str(), role) {
@@ -1531,7 +1544,10 @@ impl Store {
             if parse_time(&r.through).is_none() {
                 return Err(RpcError::invalid_params("recovered.through must be an RFC 3339 time"));
             }
-            if r.files.len() > 100 || r.files.iter().any(|f| f.is_empty() || f.len() > 1000) {
+            if !matches!(r.reason.as_deref(), None | Some("work" | "stop-failure" | "session-end")) {
+                return Err(RpcError::invalid_params("unknown recovery reason"));
+            }
+            if r.files.len() > 100 || r.files.iter().any(|f| f.trim().is_empty() || f.len() > 1000) {
                 return Err(RpcError::invalid_params("recovered.files takes up to 100 paths"));
             }
         }
@@ -1557,6 +1573,16 @@ impl Store {
         }
         let s = Self::need_session(&tx, &a.session_id)?;
         let pid = s.project_id.ok_or_else(|| RpcError::new(code::UNBOUND, "session is not bound to a project; checkpoint not stored"))?;
+        // Keep old event IDs retryable, but never replace useful progress
+        // with an empty checkpoint that Pier would refuse to store.
+        if payload.goal.is_none()
+            && payload.decisions.as_deref().unwrap_or_default().is_empty()
+            && payload.tried.as_deref().unwrap_or_default().is_empty()
+            && [&payload.verified, &payload.unverified, &payload.next].iter().all(|items| items.as_deref().unwrap_or_default().is_empty())
+            && payload.recovered.as_ref().is_none_or(|r| r.files.is_empty())
+        {
+            return Err(RpcError::invalid_params("checkpoint needs progress"));
+        }
         let rev: i64 = tx.query_row("SELECT COALESCE(MAX(revision),0)+1 FROM checkpoints WHERE session_id=?1", [&s.id], |r| r.get(0))?;
         tx.execute(
             "INSERT INTO checkpoints(id, project_id, session_id, revision, payload_json, created_at) VALUES (?1,?2,?3,?4,?5,?6)",
@@ -1601,9 +1627,11 @@ impl Store {
         let a: P = p(params)?;
         let limit = a.limit.unwrap_or(50).clamp(1, 1000);
         let ids: Vec<String> = match (&a.session_id, &a.project_id) {
-            (Some(s), _) => {
-                let mut st = self.conn.prepare_cached("SELECT id FROM checkpoints WHERE session_id=?1 ORDER BY revision DESC LIMIT ?2")?;
-                let v = st.query_map(params![s, limit], |r| r.get(0))?.collect::<Result<_, _>>()?;
+            (Some(s), project) => {
+                let mut st = self.conn.prepare_cached(
+                    "SELECT id FROM checkpoints WHERE session_id=?1 AND (?3 IS NULL OR project_id=?3) ORDER BY revision DESC LIMIT ?2",
+                )?;
+                let v = st.query_map(params![s, limit, project], |r| r.get(0))?.collect::<Result<_, _>>()?;
                 v
             }
             (None, Some(pj)) => {
@@ -1697,11 +1725,22 @@ impl Store {
         let a: P = p(params)?;
         validate_text(&a.kind, "kind", 128)?;
         let now = self.clock.now_ms();
-        let at = a.occurred_at.as_deref().and_then(parse_time).unwrap_or(now);
+        let at = match a.occurred_at {
+            Some(t) => parse_time(&t).ok_or_else(|| RpcError::invalid_params("invalid occurred_at"))?,
+            None => now,
+        };
         let tx = self.conn.transaction_with_behavior(TransactionBehavior::Immediate)?;
-        let pid = match &a.session_id {
-            Some(sid) => Self::need_session(&tx, sid)?.project_id,
-            None => a.project_id.clone(),
+        let pid = if let Some(sid) = &a.session_id {
+            let pid = Self::need_session(&tx, sid)?.project_id;
+            if a.project_id.is_some() && a.project_id != pid {
+                return Err(RpcError::invalid_params("project_id does not match session"));
+            }
+            pid
+        } else {
+            if let Some(id) = &a.project_id {
+                Self::project_json(&tx, id)?;
+            }
+            a.project_id
         };
         let detail = a.detail.map(|d| serde_json::to_string(&d)).transpose()?;
         if detail.as_ref().is_some_and(|d| d.len() > 16 * 1024) {
@@ -1722,23 +1761,34 @@ impl Store {
             project_id: Option<String>,
             session_id: Option<String>,
             limit: Option<i64>,
+            after_id: Option<i64>,
         }
         let a: P = p(params)?;
         if a.project_id.is_none() && a.session_id.is_none() {
             return Err(RpcError::invalid_params("project_id or session_id is required"));
         }
+        let limit = a.limit.unwrap_or(500).clamp(1, 5000);
+        let after = a.after_id.unwrap_or(0);
+        if after < 0 {
+            return Err(RpcError::invalid_params("after_id must be non-negative"));
+        }
         let mut stmt = self.conn.prepare_cached(
             "SELECT id, session_id, client, kind, gap, detail_json, occurred_at FROM events
-             WHERE (?1 IS NULL OR project_id=?1) AND (?2 IS NULL OR session_id=?2) ORDER BY id LIMIT ?3",
+             WHERE (?1 IS NULL OR project_id=?1) AND (?2 IS NULL OR session_id=?2) AND id > ?4 ORDER BY id LIMIT ?3",
         )?;
-        let v: Vec<Value> = stmt
-            .query_map(params![a.project_id, a.session_id, a.limit.unwrap_or(500).clamp(1, 5000)], |r| {
+        let mut v: Vec<Value> = stmt
+            .query_map(params![a.project_id, a.session_id, limit + 1, after], |r| {
                 let d: Option<String> = r.get(5)?;
                 Ok(json!({"id": r.get::<_, i64>(0)?, "session_id": r.get::<_, Option<String>>(1)?, "client": r.get::<_, String>(2)?,
                     "kind": r.get::<_, String>(3)?, "gap": r.get::<_, i64>(4)? == 1,
                     "detail": d.and_then(|d| serde_json::from_str::<Value>(&d).ok()), "occurred_at": fmt_time(r.get(6)?)}))
             })?
             .collect::<Result<_, _>>()?;
+        if v.len() > limit as usize {
+            v.pop();
+            let next = v.last().map(|event| &event["id"]);
+            return Ok(json!({"events": v, "next_after_id": next}));
+        }
         Ok(json!({"events": v}))
     }
 

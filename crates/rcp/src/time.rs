@@ -72,6 +72,9 @@ pub fn fmt_time(ms: i64) -> String {
     )
 }
 
+/// UTC instants expressible with a four-digit year.
+pub(crate) const UTC_RANGE: std::ops::RangeInclusive<i64> = -62_167_219_200_000..=253_402_300_799_999;
+
 /// Parse RFC 3339 (`Z` or `±HH:MM` offset, optional fraction) into epoch ms.
 pub fn parse_time(s: &str) -> Option<i64> {
     let b = s.as_bytes();
@@ -123,12 +126,31 @@ pub fn parse_time(s: &str) -> Option<i64> {
         return None;
     }
     let secs = days * 86_400 + h * 3600 + mi * 60 + se - offset_min * 60;
-    Some(secs * 1000 + frac_ms)
+    // A leap second can only precede midnight at the end of a UTC month.
+    if se == 60 && (secs.rem_euclid(86_400) != 0 || civil_from_days(secs.div_euclid(86_400)).2 != 1) {
+        return None;
+    }
+    let ms = secs * 1000 + frac_ms;
+    UTC_RANGE.contains(&ms).then_some(ms)
 }
 
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn reject_offset_overflow_beyond_four_digit_years() {
+        for bad in ["9999-12-31T23:59:59-01:00", "0000-01-01T00:00:00+00:01"] {
+            assert_eq!(parse_time(bad), None, "{bad}");
+        }
+    }
+
+    #[test]
+    fn leap_seconds_require_a_utc_month_boundary() {
+        assert_eq!(parse_time("2026-04-14T12:34:60Z"), None);
+        assert_eq!(parse_time("2016-12-31T23:59:60+01:00"), None);
+        assert_eq!(parse_time("2017-01-01T00:59:60+01:00"), Some(1_483_228_800_000));
+    }
 
     #[test]
     fn reject_normalized_timestamps() {

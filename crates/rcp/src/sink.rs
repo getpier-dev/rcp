@@ -345,7 +345,11 @@ impl PierHttp {
             .map_err(Self::err)?
             .into_json()
             .map_err(|e| format!("Pier sent a reply that isn't JSON: {e}"))?;
-        let receipt = r["receipt"].as_str().map(str::to_string).unwrap_or_else(|| format!("pier:{}:{checkpoint_id}", target.project));
+        let receipt = r["receipt"]
+            .as_str()
+            .filter(|s| !s.trim().is_empty())
+            .ok_or_else(|| "Pier did not return a delivery receipt".to_string())?
+            .to_owned();
         match r["status"].as_str() {
             Some("saved") => Ok(Delivery::Accepted(receipt)),
             Some("unchanged") | Some("stale") => Ok(Delivery::AlreadyHad(receipt)),
