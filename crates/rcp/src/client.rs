@@ -110,10 +110,18 @@ impl Client {
                 Some(got) if got == id => break v,
                 // The late reply to an earlier call that timed out.
                 Some(got) if got < id => continue,
-                _ => return Err(ClientError::Protocol(format!("response id mismatch: {v}"))),
+                _ => return Err(ClientError::Protocol("response id mismatch".into())),
             }
         };
+        if v["jsonrpc"] != "2.0" || v.get("method").is_some()
+            || v.get("result").is_some() == v.get("error").is_some()
+        {
+            return Err(ClientError::Protocol("invalid response envelope".into()));
+        }
         if let Some(e) = v.get("error") {
+            if !e["code"].is_i64() || !e["message"].is_string() {
+                return Err(ClientError::Protocol("invalid response error".into()));
+            }
             return Err(ClientError::Rpc(RpcError::from_json(e)));
         }
         Ok(v.get("result").cloned().unwrap_or(Value::Null))
@@ -135,12 +143,28 @@ mod tests {
             let mut l = String::new();
             r.read_line(&mut l).unwrap();
             // Half of the first reply, then nothing until the client has given up on it.
-            w.write_all(br#"{"id":1,"result":"ol"#).unwrap();
+            w.write_all(br#"{"jsonrpc":"2.0","id":1,"result":"ol"#).unwrap();
             r.read_line(&mut l).unwrap();
-            w.write_all(b"d\"}\n{\"id\":2,\"result\":\"new\"}\n").unwrap();
+            w.write_all(b"d\"}\n{\"jsonrpc\":\"2.0\",\"id\":2,\"result\":\"new\"}\n").unwrap();
         });
         assert!(matches!(c.call("slow", json!({})), Err(ClientError::Io(_))));
         assert_eq!(c.call("next", json!({})).unwrap(), "new");
         server.join().unwrap();
+    }
+
+    #[test]
+    fn malformed_acknowledgements_do_not_confirm_writes() {
+        for frame in [
+            json!({"jsonrpc":"2.0","id":1}),
+            json!({"jsonrpc":"1.0","id":1,"result":{}}),
+            json!({"jsonrpc":"2.0","id":1,"method":"ping","result":{}}),
+            json!({"jsonrpc":"2.0","id":1,"result":{},"error":{"code":1,"message":"bad"}}),
+            json!({"jsonrpc":"2.0","id":1,"error":"oops"}),
+        ] {
+            let (a, mut b) = Stream::pair().unwrap();
+            let mut c = Client { reader: BufReader::new(a.try_clone().unwrap()), writer: a, next_id: 1, line: vec![] };
+            writeln!(b, "{frame}").unwrap();
+            assert!(matches!(c.call("write", json!({})), Err(ClientError::Protocol(_))), "{frame}");
+        }
     }
 }
