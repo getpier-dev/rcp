@@ -3,8 +3,8 @@
 //! the next agent needs most.
 
 /// Sections in the order they earn their place. Titles not listed come last.
-const ORDER: [&str; 8] =
-    ["Last handoff", "Before you resume", "Brief", "Waiting on the person", "Working now", "Latest", "Unconfirmed decisions", "Decisions"];
+const ORDER: [&str; 10] =
+    ["Last handoff", "Before you resume", "Open reviews", "Brief", "Waiting on the person", "Working now", "Auto-saved progress", "Latest", "Unconfirmed decisions", "Decisions"];
 
 struct Section<'a> {
     title: &'a str,
@@ -38,7 +38,7 @@ fn head(text: &str, room: usize) -> String {
         out.push_str(l);
         out.push('\n');
     }
-    if out.is_empty() {
+    if out.is_empty() || (out.starts_with("## ") && out.lines().count() == 1) {
         // One very long line: part of it says more than nothing.
         out = text.chars().take(room).collect();
     }
@@ -69,7 +69,7 @@ fn newest(text: &str, room: usize) -> String {
         }
         let n = entries[i].chars().count() + 1;
         if n > left {
-            if handoff == Some(i) && left > 200 {
+            if (handoff == Some(i) || !keep.iter().any(|&k| k)) && left > 1 {
                 entries[i] = head(&entries[i], left);
                 left = 0;
                 keep[i] = true;
@@ -102,8 +102,8 @@ pub fn fit(body: &str, room: usize) -> (String, bool) {
         let len = s.text.chars().count() + 2;
         // The handoff may take all that's left, the log most of it, and a long list in between half.
         let most = match rank(s.title) {
-            0..=2 | 8 => left,
-            6 => left * 4 / 5,
+            0..=2 | 10 => left,
+            8 => left * 4 / 5,
             _ => left / 2,
         };
         if len <= most {
@@ -160,5 +160,40 @@ mod tests {
     fn a_handoff_with_its_own_section_is_kept_too() {
         let s = sample().replace("## Latest", "## Last handoff\n- codex — handoff\n  Next: the real one\n\n## Latest");
         assert!(fit(&s, 1200).0.contains("Next: the real one"));
+    }
+}
+
+#[cfg(test)]
+mod clipping {
+    use super::*;
+
+    #[test]
+    fn long_first_line_keeps_the_handoff_action() {
+        let body = format!("## Last handoff\nNext: ship {}", "x".repeat(400));
+        assert!(fit(&body, 200).0.contains("Next: ship"));
+    }
+
+    #[test]
+    fn oversized_latest_entry_keeps_recent_evidence() {
+        let body = format!("## Latest\n- older\n- newest {}", "x".repeat(400));
+        assert!(fit(&body, 300).0.contains("newest"));
+    }
+
+    #[test]
+    fn limited_room_still_shows_the_embedded_handoff() {
+        let body = format!("## Latest\n- editor — handoff\n  Next: repair\n  {}", "x".repeat(400));
+        assert!(fit(&body, 220).0.contains("Next: repair"));
+    }
+
+    #[test]
+    fn open_reviews_survive_decision_history() {
+        let body = format!("## Decisions\n{}\n## Open reviews\n- Retest parser", "- rule\n".repeat(200));
+        assert!(fit(&body, 500).0.contains("Retest parser"));
+    }
+
+    #[test]
+    fn checkpoint_survives_when_it_is_the_only_recent_work() {
+        let body = format!("## Decisions\n{}\n## Auto-saved progress (checkpoints, not handoffs)\n- running tests", "- rule\n".repeat(200));
+        assert!(fit(&body, 500).0.contains("running tests"));
     }
 }

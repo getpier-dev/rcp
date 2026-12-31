@@ -52,6 +52,7 @@ CREATE INDEX IF NOT EXISTS events_gaps ON events(project_id, id) WHERE gap=1;
 CREATE TABLE IF NOT EXISTS outbox(checkpoint_id TEXT NOT NULL, sink TEXT NOT NULL, project_id TEXT NOT NULL, status TEXT NOT NULL, attempts INTEGER NOT NULL DEFAULT 0, last_error TEXT, updated_at INTEGER NOT NULL, confirmed_at INTEGER, receipt TEXT, PRIMARY KEY(checkpoint_id, sink));
 CREATE INDEX IF NOT EXISTS outbox_pending ON outbox(sink, project_id, attempts, updated_at) WHERE status='pending';
 CREATE TABLE IF NOT EXISTS pier_pull_errors(project_id TEXT PRIMARY KEY REFERENCES projects(id), error TEXT NOT NULL, tried_at INTEGER NOT NULL);
+CREATE TABLE IF NOT EXISTS clipped_snapshots(project_id TEXT PRIMARY KEY REFERENCES projects(id));
 CREATE TABLE IF NOT EXISTS pier_snapshots(project_id TEXT PRIMARY KEY REFERENCES projects(id), body TEXT NOT NULL, fetched_at INTEGER NOT NULL, last_error TEXT, tried_at INTEGER NOT NULL);
 INSERT OR IGNORE INTO meta(key, value) VALUES ('schema_version', '1');
 "#;
@@ -905,6 +906,15 @@ impl Store {
             (pid, a.kind.unwrap_or_else(|| "instruction".into()), a.scope.unwrap_or_default(), a.trigger)
         };
         validate_scope(&scope)?;
+        if let Some(sid) = &scope.session_id {
+            let target = Self::need_session(&tx, sid)?;
+            if target.project_id.as_deref() != Some(project_id.as_str()) {
+                return Err(RpcError::invalid_params("target session does not belong to the memory project"));
+            }
+        }
+        if let Some(agent) = &scope.agent_type {
+            validate_text(agent, "agent_type", 128)?;
+        }
         let trigger = Self::normalize_trigger(&kind, trigger)?;
         let session_id = a.proposed_by.and_then(|b| b.session_id);
         if let Some(sid) = &session_id {
@@ -1390,14 +1400,14 @@ impl Store {
                 cv["origin"] = json!(origin);
                 if let Some(ds) = cv.get("decisions").and_then(Value::as_array) {
                     for (i, d) in ds.iter().enumerate() {
-                        if d.get("why").is_none_or(Value::is_null) {
+                        if d.get("why").and_then(Value::as_str).is_none_or(|value| value.trim().is_empty()) {
                             gaps.push(json!({"kind": "missing_reason", "checkpoint_id": cid, "entry": format!("decisions[{i}]"), "detail": "decision recorded without a reason; the reason is unknown"}));
                         }
                     }
                 }
                 if let Some(ts) = cv.get("tried").and_then(Value::as_array) {
                     for (i, t) in ts.iter().enumerate() {
-                        if t.get("why_ruled_out").is_none_or(Value::is_null) {
+                        if t.get("why_ruled_out").and_then(Value::as_str).is_none_or(|value| value.trim().is_empty()) {
                             gaps.push(json!({"kind": "missing_reason", "checkpoint_id": cid, "entry": format!("tried[{i}]"), "detail": "nobody recorded why this was ruled out"}));
                         }
                     }
@@ -1473,17 +1483,18 @@ impl Store {
 
         // Pier's shared state, when sync is on and a pull has run: shown as from Pier, never as authority.
         let mut pier = Value::Null;
-        let snap: Option<(String, i64)> = tx
+        let snap: Option<(String, i64, bool)> = tx
             .query_row(
-                "SELECT ps.body, ps.fetched_at FROM pier_snapshots ps JOIN sync_policies sp ON sp.project_id=ps.project_id AND sp.sink='pier' AND sp.enabled=1 WHERE ps.project_id=?1",
+                "SELECT ps.body, ps.fetched_at, EXISTS(SELECT 1 FROM clipped_snapshots WHERE project_id=ps.project_id) FROM pier_snapshots ps JOIN sync_policies sp ON sp.project_id=ps.project_id AND sp.sink='pier' AND sp.enabled=1 WHERE ps.project_id=?1",
                 [&project_id],
-                |r| Ok((r.get(0)?, r.get(1)?)),
+                |r| Ok((r.get(0)?, r.get(1)?, r.get(2)?)),
             )
             .optional()?;
-        if let Some((body, at)) = snap {
+        if let Some((body, at, clipped)) = snap {
             let room = budget.saturating_sub(used);
             if room >= 400 {
                 let (text, cut) = crate::snapshot::fit(&body, room - 200);
+                let cut = cut || clipped;
                 if cut {
                     complete = false;
                 }
@@ -1915,25 +1926,25 @@ impl Store {
         let now = self.clock.now_ms();
         let tx = self.conn.transaction_with_behavior(TransactionBehavior::Immediate)?;
         for (cid, res) in results {
-            let (status, receipt, err) = match res {
-                Ok(Delivery::Accepted(r)) => {
-                    delivered += 1;
-                    ("confirmed", Some(r), None)
-                }
-                Ok(Delivery::AlreadyHad(r)) => {
-                    had += 1;
-                    ("confirmed", Some(r), None)
-                }
-                Err(e) => {
-                    failed += 1;
-                    last_error = Some(e.clone());
-                    ("pending", None, Some(e))
-                }
+            let (status, receipt, err) = match &res {
+                Ok(Delivery::Accepted(r) | Delivery::AlreadyHad(r)) => ("confirmed", Some(r), None),
+                Err(e) => ("pending", None, Some(e)),
             };
-            tx.prepare_cached(
+            let changed = tx.prepare_cached(
                 "UPDATE outbox SET status=?1, receipt=?2, last_error=?3, attempts=attempts+1, updated_at=?4,
                  confirmed_at=CASE WHEN ?1='confirmed' THEN ?4 ELSE confirmed_at END WHERE checkpoint_id=?5 AND sink='pier' AND status='pending'",
             )?.execute(params![status, receipt, err, now, cid])?;
+            if changed == 0 {
+                continue;
+            }
+            match res {
+                Ok(Delivery::Accepted(_)) => delivered += 1,
+                Ok(Delivery::AlreadyHad(_)) => had += 1,
+                Err(e) => {
+                    failed += 1;
+                    last_error = Some(e);
+                }
+            }
         }
         tx.commit()?;
         let mut out = json!({"sink": kind, "delivered": delivered, "already_had": had, "failed": failed});
@@ -1976,8 +1987,16 @@ impl Store {
         let now = self.clock.now_ms();
         match res {
             Ok(Some(body)) => {
-                let (body, _) = crate::snapshot::fit(&body, 16_000);
+                let (body, clipped) = crate::snapshot::fit(&body, 16_000);
+                if body.trim().is_empty() {
+                    return self.pull_record(project_id, Err("empty shared context".into()));
+                }
                 let tx = self.conn.transaction_with_behavior(TransactionBehavior::Immediate)?;
+                if clipped {
+                    tx.execute("INSERT OR IGNORE INTO clipped_snapshots(project_id) VALUES (?1)", [project_id])?;
+                } else {
+                    tx.execute("DELETE FROM clipped_snapshots WHERE project_id=?1", [project_id])?;
+                }
                 tx.execute("DELETE FROM pier_pull_errors WHERE project_id=?1", [project_id])?;
                 tx.execute(
                     "INSERT INTO pier_snapshots(project_id, body, fetched_at, last_error, tried_at) VALUES (?1,?2,?3,NULL,?3)

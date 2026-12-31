@@ -131,8 +131,9 @@ fn failed_batch_yields_to_new_work_and_receipts_are_monotonic() {
     assert_eq!(retry[0].0, "c50");
     db.flush_record("mock", vec![("c50".into(), Ok(Delivery::Accepted("saved".into())))])
         .unwrap();
-    db.flush_record("mock", vec![("c50".into(), Err("late failure".into()))])
+    let late = db.flush_record("mock", vec![("c50".into(), Err("late failure".into()))])
         .unwrap();
+    assert_eq!(late["failed"], 0);
     let cp = db
         .handle("checkpoints/get", json!({"checkpoint_id":"c50"}), Role::Bridge)
         .unwrap();
@@ -197,4 +198,31 @@ fn every_pier_request_names_this_version() {
     pier.whoami().unwrap();
     pier.pull("demo").unwrap();
     server.join().unwrap();
+}
+
+fn snapshot_fixture() -> (Store,String,String) {
+    let mut db=Store::open(Path::new(":memory:"),Clock::System,None).unwrap();
+    let ws=std::env::current_dir().unwrap();
+    let pid=db.handle("projects/bind",json!({"path":ws}),Role::User).unwrap()["project"]["id"].as_str().unwrap().to_string();
+    db.handle("projects/setSync", json!({"project_id":pid,"sink":"pier","enabled":true}),Role::User).unwrap();
+    let sid=db.handle("sessions/register",json!({"client":"editor","external_id":"a","cwd":ws}),Role::Bridge).unwrap()["session"]["id"].as_str().unwrap().to_string();
+    (db,pid,sid)
+}
+
+#[test]
+fn remembered_truncation_survives_a_larger_recall_budget() {
+    let (mut db,pid,sid)=snapshot_fixture();
+    db.pull_record(&pid,Ok(Some("x".repeat(20000)))).unwrap();
+    let r=db.handle("context/recall",json!({"session_id":sid,"event":"turn","budget_chars":30000}),Role::Bridge).unwrap();
+    assert_eq!(r["packet"]["pier"]["truncated"],true);
+    assert_eq!(r["packet"]["complete"],false);
+}
+
+#[test]
+fn blank_pull_keeps_the_last_good_shared_context() {
+    let (mut db,pid,sid)=snapshot_fixture();
+    db.pull_record(&pid,Ok(Some("useful".into()))).unwrap();
+    db.pull_record(&pid,Ok(Some("  ".into()))).unwrap();
+    let r=db.handle("context/recall",json!({"session_id":sid,"event":"turn"}),Role::Bridge).unwrap();
+    assert_eq!(r["packet"]["pier"]["text"],"useful");
 }

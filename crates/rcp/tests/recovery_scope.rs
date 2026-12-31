@@ -99,3 +99,63 @@ fn child_sessions_need_a_client_identity() {
         .clone();
     assert!(c.call("sessions/linkChild",json!({"parent_session_id":sid,"client":"","external_id":"child","lineage_source":"editor"})).is_err());
 }
+
+#[test]
+fn reject_unreachable_session_memory_and_blank_delegation() {
+    let h = H::new();
+    let first = h.bind(&h.ws("first"));
+    let ws = h.ws("second");
+    h.bind(&ws);
+    let mut c = h.bridge();
+    let sid = c
+        .call(
+            "sessions/register",
+            json!({"client":"editor","external_id":"other","cwd":ws}),
+        )
+        .unwrap()["session"]["id"]
+        .clone();
+    let mut accepted = vec![];
+    for scope in [
+        json!({"audience":"session","session_id":sid}),
+        json!({"audience":"session","session_id":"unknown"}),
+        json!({"audience":"delegated","agent_type":" "}),
+    ] {
+        if c.call(
+            "memory/propose",
+            json!({"project_id":first,"text":"Rule","scope":scope}),
+        )
+        .is_ok()
+        {
+            accepted.push(scope);
+        }
+    }
+    assert!(accepted.is_empty(), "{accepted:?}");
+}
+
+#[test]
+fn whitespace_is_not_a_recorded_reason() {
+    let h = H::new();
+    let ws = h.ws("why");
+    h.bind(&ws);
+    let mut c = h.bridge();
+    let sid = c
+        .call(
+            "sessions/register",
+            json!({"client":"editor","external_id":"why","cwd":ws}),
+        )
+        .unwrap()["session"]["id"]
+        .clone();
+    c.call("checkpoints/append",json!({"session_id":sid,"event_id":"why","decisions":[{"text":"use sqlite","why":"  "}],"tried":[{"text":"other","why_ruled_out":""}]})).unwrap();
+    let p = c
+        .call("context/recall", json!({"session_id":sid,"event":"turn"}))
+        .unwrap();
+    assert_eq!(
+        p["packet"]["gaps"]
+            .as_array()
+            .unwrap()
+            .iter()
+            .filter(|g| g["kind"] == "missing_reason")
+            .count(),
+        2
+    );
+}
