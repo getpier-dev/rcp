@@ -640,6 +640,7 @@ impl Store {
         }
         let a: P = p(params)?;
         validate_text(&a.external_id, "external_id", 256)?;
+        validate_text(&a.client, "client", 128)?;
         validate_text(&a.lineage_source, "lineage_source", 128)?;
         let now = self.clock.now_ms();
         let tx = self.conn.transaction_with_behavior(TransactionBehavior::Immediate)?;
@@ -711,12 +712,19 @@ impl Store {
         let a: P = p(params)?;
         let c = &self.conn;
         let ids: Vec<String> = match (&a.session_id, &a.project_id) {
-            (Some(sid), _) => vec![Self::need_session(c, sid)?.id],
+            (Some(sid), project) => {
+                let s = Self::need_session(c, sid)?;
+                if a.except.as_ref() == Some(sid) || (project.is_some() && project != &s.project_id) {
+                    vec![]
+                } else {
+                    vec![s.id]
+                }
+            }
             (None, Some(pid)) => {
                 let mut st = c.prepare_cached(
                     "SELECT s.id FROM sessions s JOIN events t ON t.session_id=s.id AND t.kind='turn'
                      WHERE s.project_id=?1 AND s.parent_id IS NULL AND s.id IS NOT ?2 AND t.recorded_at >= ?3
-                       AND json_extract(t.detail_json,'$.log') IS NOT NULL
+                       AND json_type(t.detail_json,'$.log')='text' AND trim(json_extract(t.detail_json,'$.log'))<>''
                      GROUP BY s.id ORDER BY MAX(t.id) DESC LIMIT 40",
                 )?;
                 let since = self.clock.now_ms() - RECOVER_WITHIN_MS;
@@ -731,7 +739,7 @@ impl Store {
             let Some(pid) = &s.project_id else { continue };
             let log: Option<String> = c
                 .query_row(
-                    "SELECT json_extract(detail_json,'$.log') FROM events WHERE session_id=?1 AND kind='turn' AND json_extract(detail_json,'$.log') IS NOT NULL
+                    "SELECT json_extract(detail_json,'$.log') FROM events WHERE session_id=?1 AND kind='turn' AND json_type(detail_json,'$.log')='text' AND trim(json_extract(detail_json,'$.log'))<>''
                      ORDER BY id DESC LIMIT 1",
                     [&id],
                     |r| r.get(0),
@@ -739,8 +747,15 @@ impl Store {
                 .optional()?;
             let looked: Option<i64> = c
                 .query_row(
-                    "SELECT json_extract(detail_json,'$.bytes') FROM events WHERE session_id=?1 AND kind='recover.looked' ORDER BY id DESC LIMIT 1",
-                    [&id],
+                    "SELECT json_extract(detail_json,'$.bytes') FROM events WHERE session_id=?1 AND kind='recover.looked'
+                       AND json_type(detail_json,'$.bytes')='integer' AND typeof(json_extract(detail_json,'$.bytes'))='integer'
+                       AND json_extract(detail_json,'$.bytes')>=0
+                       AND (SELECT json_extract(t.detail_json,'$.log') FROM events t
+                            WHERE t.session_id=?1 AND t.kind='turn' AND t.id<events.id
+                              AND json_type(t.detail_json,'$.log')='text' AND trim(json_extract(t.detail_json,'$.log'))<>''
+                            ORDER BY t.id DESC LIMIT 1)=?2
+                     ORDER BY id DESC LIMIT 1",
+                    params![id,log],
                     |r| r.get(0),
                 )
                 .optional()?
